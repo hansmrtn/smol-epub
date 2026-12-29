@@ -689,8 +689,8 @@ impl HtmlStripStream {
         // encode to UTF-8 and queue each byte
         let mut tmp = [0u8; 4];
         let n = encode_codepoint_utf8(cp, &mut tmp);
-        for i in 0..n {
-            self.queue_text(tmp[i]);
+        for &b in &tmp[..n] {
+            self.queue_text(b);
         }
     }
 
@@ -910,8 +910,8 @@ pub fn strip_html_inplace(buf: &mut Vec<u8>) {
                     } else {
                         let mut tmp = [0u8; 4];
                         let n = encode_codepoint_utf8(cp, &mut tmp);
-                        for i in 0..n {
-                            buf[w] = tmp[i];
+                        for &b in &tmp[..n] {
+                            buf[w] = b;
                             w += 1;
                         }
                         last_was_space = false;

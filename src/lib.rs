@@ -18,12 +18,13 @@
 //! | [`cache`] | Chapter decompress-and-strip pipeline with cache metadata |
 //! | [`png`] | PNG decoder → 1-bit Floyd–Steinberg dithered bitmap *(feature `images`)* |
 //! | [`jpeg`] | JPEG decoder → 1-bit Floyd–Steinberg dithered bitmap *(feature `images`)* |
+//! | [`gif`] | First-frame GIF decoder → fitted 1-bit bitmap *(feature `images`)* |
 //!
 //! ## Feature flags
 //!
 //! | Flag | Default | Description |
 //! |------|---------|-------------|
-//! | `images` | ✓ | Enable [`png`] and [`jpeg`] image decoders |
+//! | `images` | ✓ | Enable [`png`], [`jpeg`], and [`gif`] image decoders |
 //!
 //! ## Streaming I/O model
 //!
@@ -86,12 +87,105 @@ pub mod xml;
 pub mod zip;
 
 #[cfg(feature = "images")]
+pub mod gif;
+#[cfg(feature = "images")]
 pub mod jpeg;
 #[cfg(feature = "images")]
 pub mod png;
 
 #[cfg(feature = "async")]
 pub mod async_io;
+
+/// Supported book-image formats.
+#[cfg(feature = "images")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// JPEG.
+    Jpeg,
+    /// PNG.
+    Png,
+    /// GIF87a or GIF89a (first frame).
+    Gif,
+}
+
+#[cfg(feature = "images")]
+impl ImageFormat {
+    /// Detect a supported image by its signature, not its filename.
+    pub fn from_signature(data: &[u8]) -> Option<Self> {
+        if data.starts_with(&[0xff, 0xd8]) {
+            Some(Self::Jpeg)
+        } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+            Some(Self::Png)
+        } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+            Some(Self::Gif)
+        } else {
+            None
+        }
+    }
+
+    /// Detect a supported format by a case-insensitive path extension.
+    pub fn from_path(path: &str) -> Option<Self> {
+        let (_, extension) = path.rsplit_once('.')?;
+        if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
+            Some(Self::Jpeg)
+        } else if extension.eq_ignore_ascii_case("png") {
+            Some(Self::Png)
+        } else if extension.eq_ignore_ascii_case("gif") {
+            Some(Self::Gif)
+        } else {
+            None
+        }
+    }
+}
+
+/// Decode a supported image, detecting its format from the actual bytes.
+#[cfg(feature = "images")]
+pub fn decode_image_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedImage, &'static str> {
+    match ImageFormat::from_signature(data) {
+        Some(ImageFormat::Jpeg) => jpeg::decode_jpeg_fit(data, max_w, max_h),
+        Some(ImageFormat::Png) => png::decode_png_fit(data, max_w, max_h),
+        Some(ImageFormat::Gif) => gif::decode_gif_fit(data, max_w, max_h),
+        None => Err("image: unsupported format"),
+    }
+}
+
+/// Read an image signature from a stored or raw-DEFLATE ZIP entry.
+///
+/// `data_size` is the entry's compressed size when `deflated` is true.
+#[cfg(feature = "images")]
+pub fn detect_image_format_sd<F>(
+    mut read: F,
+    data_offset: u32,
+    data_size: u32,
+    deflated: bool,
+) -> Result<ImageFormat, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    let mut signature = [0u8; 8];
+    if deflated {
+        use png::ReadExact;
+        png::DeflateSource::new(read, data_offset, data_size)?.read_exact(&mut signature)?;
+    } else {
+        let end = data_offset
+            .checked_add(data_size)
+            .ok_or("image: entry range overflow")?;
+        let mut done = 0;
+        while done < signature.len() {
+            let offset = data_offset + done as u32;
+            let count = (end.saturating_sub(offset) as usize).min(signature.len() - done);
+            if count == 0 {
+                return Err("image: truncated signature");
+            }
+            let n = read(offset, &mut signature[done..done + count])?;
+            if n == 0 {
+                return Err("image: truncated signature");
+            }
+            done += n;
+        }
+    }
+    ImageFormat::from_signature(&signature).ok_or("image: unsupported format")
+}
 
 // ── shared types ────────────────────────────────────────────────────
 

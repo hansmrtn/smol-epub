@@ -43,6 +43,14 @@ const CHUNK_SIZE: usize = 4096;
 // DEFLATE sliding-window size for streaming ZIP decompression
 const DEFLATE_WINDOW: usize = 32768;
 
+#[inline]
+fn validate_max_dimensions(max_w: u16, max_h: u16) -> Result<(), &'static str> {
+    if max_w == 0 || max_h == 0 {
+        return Err("jpeg: max_w and max_h must be non-zero");
+    }
+    Ok(())
+}
+
 // zig-zag scan order
 
 #[rustfmt::skip]
@@ -208,7 +216,13 @@ impl<F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>> ChunkReader<F> {
             self.len = 0;
             return Ok(());
         }
-        self.offset += n as u32;
+        if n > want {
+            return Err("jpeg: read callback returned oversized count");
+        }
+        self.offset = self
+            .offset
+            .checked_add(n as u32)
+            .ok_or("jpeg: read offset overflows u32")?;
         self.pos = 0;
         self.len = n;
         Ok(())
@@ -253,6 +267,11 @@ impl<F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>> DeflateReader<F> {
     fn new(read_fn: F, data_offset: u32, comp_size: u32) -> Result<Self, &'static str> {
         use miniz_oxide::inflate::core::DecompressorOxide;
 
+        data_offset
+            .checked_add(comp_size)
+            .ok_or("jpeg: DEFLATE entry range overflows u32")?;
+        let comp_size =
+            usize::try_from(comp_size).map_err(|_| "jpeg: compressed size too large")?;
         let decomp_ptr =
             unsafe { alloc::alloc::alloc_zeroed(core::alloc::Layout::new::<DecompressorOxide>()) };
         if decomp_ptr.is_null() {
@@ -274,7 +293,7 @@ impl<F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>> DeflateReader<F> {
         Ok(Self {
             read_fn,
             file_pos: data_offset,
-            comp_left: comp_size as usize,
+            comp_left: comp_size,
             rbuf,
             in_avail: 0,
             decomp,
@@ -288,8 +307,8 @@ impl<F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>> DeflateReader<F> {
 
     // decompress more data into the circular window
     fn pump(&mut self) -> Result<(), &'static str> {
-        use miniz_oxide::inflate::core::{decompress, inflate_flags};
         use miniz_oxide::inflate::TINFLStatus;
+        use miniz_oxide::inflate::core::{decompress, inflate_flags};
 
         if self.done {
             return Ok(());
@@ -304,7 +323,13 @@ impl<F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>> DeflateReader<F> {
                 &mut self.rbuf[self.in_avail..self.in_avail + want],
             ) {
                 Ok(n) if n > 0 => {
-                    self.file_pos += n as u32;
+                    if n > want {
+                        return Err("jpeg: read callback returned oversized count");
+                    }
+                    self.file_pos = self
+                        .file_pos
+                        .checked_add(n as u32)
+                        .ok_or("jpeg: DEFLATE read offset overflows u32")?;
                     self.comp_left -= n;
                     self.in_avail += n;
                 }
@@ -323,20 +348,31 @@ impl<F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>> DeflateReader<F> {
 
         let write_pos = self.dict_pos & (DEFLATE_WINDOW - 1);
         let (status, consumed, produced) = decompress(
-            &mut *self.decomp,
+            &mut self.decomp,
             &self.rbuf[..self.in_avail],
             &mut self.window,
             write_pos,
             flags,
         );
 
+        if consumed > self.in_avail {
+            return Err("jpeg: decompressor consumed too much input");
+        }
+        if produced > self.window.len().saturating_sub(write_pos) {
+            return Err("jpeg: DEFLATE output exceeds window");
+        }
         if consumed > 0 && consumed < self.in_avail {
             self.rbuf.copy_within(consumed..self.in_avail, 0);
         }
         self.in_avail -= consumed;
-
-        self.dict_pos += produced;
-        self.avail += produced;
+        self.dict_pos = self
+            .dict_pos
+            .checked_add(produced)
+            .ok_or("jpeg: DEFLATE output position overflows")?;
+        self.avail = self
+            .avail
+            .checked_add(produced)
+            .ok_or("jpeg: DEFLATE output size overflows")?;
 
         match status {
             TINFLStatus::Done => {
@@ -366,7 +402,10 @@ impl<F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>> DeflateReader<F> {
             let contiguous = (DEFLATE_WINDOW - rp).min(self.avail);
             let n = contiguous.min(buf.len() - total);
             buf[total..total + n].copy_from_slice(&self.window[rp..rp + n]);
-            self.read_pos += n;
+            self.read_pos = self
+                .read_pos
+                .checked_add(n)
+                .ok_or("jpeg: DEFLATE read position overflow")?;
             self.avail -= n;
             total += n;
         }
@@ -387,7 +426,10 @@ impl<F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>> JpegRead for Defla
         }
         let rp = self.read_pos & (DEFLATE_WINDOW - 1);
         let b = self.window[rp];
-        self.read_pos += 1;
+        self.read_pos = self
+            .read_pos
+            .checked_add(1)
+            .ok_or("jpeg: DEFLATE read position overflow")?;
         self.avail -= 1;
         Ok(b)
     }
@@ -483,7 +525,7 @@ impl<R: JpegRead> BitReader<R> {
         if self.marker != 0 {
             let m = self.marker;
             self.marker = 0;
-            if m >= M_RST0 && m <= M_RST7 {
+            if (M_RST0..=M_RST7).contains(&m) {
                 return Ok(());
             }
             // non-RST marker; keep going
@@ -523,6 +565,7 @@ impl<R: JpegRead> BitReader<R> {
 /// The image is integer-downscaled so the result fits within
 /// `max_w` × `max_h` pixels.
 pub fn decode_jpeg_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedImage, &'static str> {
+    validate_max_dimensions(max_w, max_h)?;
     let st = parse_markers(data)?;
 
     validate_tables(&st)?;
@@ -547,13 +590,21 @@ pub fn decode_jpeg_streaming<F>(
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
 {
+    validate_max_dimensions(max_w, max_h)?;
+    let data_end = data_offset
+        .checked_add(data_size)
+        .ok_or("jpeg: entry range overflows u32")?;
     // read the first portion of the JPEG for marker parsing
-    let hdr_size = HEADER_READ.min(data_size as usize);
+    let hdr_size =
+        HEADER_READ.min(usize::try_from(data_size).map_err(|_| "jpeg: entry size too large")?);
     let mut hdr = Vec::new();
     hdr.try_reserve_exact(hdr_size)
         .map_err(|_| "jpeg: OOM for header")?;
     hdr.resize(hdr_size, 0);
     let n = read_fn(data_offset, &mut hdr)?;
+    if n > hdr.len() {
+        return Err("jpeg: read callback returned oversized count");
+    }
     hdr.truncate(n);
 
     let st = parse_markers(&hdr)?;
@@ -563,8 +614,10 @@ where
     // free header; marker data is now in JpegState
     drop(hdr);
 
-    let scan_abs = data_offset + st.scan_start as u32;
-    let end_abs = data_offset + data_size;
+    let scan_abs = data_offset
+        .checked_add(u32::try_from(st.scan_start).map_err(|_| "jpeg: scan offset too large")?)
+        .ok_or("jpeg: scan offset overflows u32")?;
+    let end_abs = data_end;
     let reader = ChunkReader::new(read_fn, scan_abs, end_abs);
 
     decode_baseline(&st, BitReader::new(reader), max_w, max_h)
@@ -600,10 +653,12 @@ pub fn decode_jpeg_deflate_streaming<F>(
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
 {
+    validate_max_dimensions(max_w, max_h)?;
     let mut deflate = DeflateReader::new(read_fn, data_offset, comp_size)?;
 
     // decompress enough for marker parsing
-    let hdr_size = HEADER_READ.min(uncomp_size as usize);
+    let hdr_size =
+        HEADER_READ.min(usize::try_from(uncomp_size).map_err(|_| "jpeg: entry size too large")?);
     let mut hdr = Vec::new();
     hdr.try_reserve_exact(hdr_size)
         .map_err(|_| "jpeg: OOM for header")?;
@@ -690,6 +745,9 @@ where
         .map_err(|_| "jpeg: OOM for header peek")?;
     hdr.resize(hdr_size, 0);
     let n = read_fn(data_offset, &mut hdr)?;
+    if n > hdr.len() {
+        return Err("jpeg: read callback returned oversized count");
+    }
     hdr.truncate(n);
     scan_sof_dimensions(&hdr)
 }
@@ -722,7 +780,7 @@ fn scan_sof_dimensions(data: &[u8]) -> Result<(u16, u16), &'static str> {
             0x00 | M_RST0..=M_RST7 => continue,
             M_SOF0 | M_SOF2 => {
                 // SOF segment: 2-byte length, 1-byte precision, 2-byte height, 2-byte width
-                if pos + 2 + 5 > len {
+                if len - pos < 7 {
                     return Err("jpeg: SOF truncated");
                 }
                 // skip segment length
@@ -743,14 +801,18 @@ fn scan_sof_dimensions(data: &[u8]) -> Result<(u16, u16), &'static str> {
             M_EOI => return Err("jpeg: EOI before SOF"),
             _ => {
                 // skip unknown marker by its 2-byte length field
-                if pos + 2 > len {
+                if len - pos < 2 {
                     return Err("jpeg: truncated marker");
                 }
                 let seg = be_u16(data, pos) as usize;
-                if seg < 2 || pos + seg > len {
+                if seg < 2 {
                     return Err("jpeg: bad marker length");
                 }
-                pos += seg;
+                let end = pos.checked_add(seg).ok_or("jpeg: marker length overflow")?;
+                if end > len {
+                    return Err("jpeg: bad marker length");
+                }
+                pos = end;
             }
         }
     }
@@ -761,7 +823,16 @@ fn scan_sof_dimensions(data: &[u8]) -> Result<(u16, u16), &'static str> {
 fn validate_tables(st: &JpegState) -> Result<(), &'static str> {
     for sci in 0..st.scan_num_comp as usize {
         let ci = st.scan_order[sci] as usize;
+        if ci >= st.num_comp as usize {
+            return Err("jpeg: invalid scan component index");
+        }
         let c = &st.comp[ci];
+        if c.qt_idx as usize >= st.qt.len()
+            || c.dc_tbl as usize >= st.dc_huff.len()
+            || c.ac_tbl as usize >= st.ac_huff.len()
+        {
+            return Err("jpeg: table index out of range");
+        }
         if !st.qt_ok[c.qt_idx as usize] {
             return Err("jpeg: missing quant table");
         }
@@ -781,6 +852,7 @@ fn decode_baseline<R: JpegRead>(
     max_w: u16,
     max_h: u16,
 ) -> Result<DecodedImage, &'static str> {
+    validate_max_dimensions(max_w, max_h)?;
     let w = st.width as usize;
     let h = st.height as usize;
     if w == 0 || h == 0 {
@@ -791,19 +863,30 @@ fn decode_baseline<R: JpegRead>(
     }
 
     let scale = {
-        let sw = (w + max_w as usize - 1) / max_w as usize;
-        let sh = (h + max_h as usize - 1) / max_h as usize;
+        let sw = w
+            .checked_add(max_w as usize - 1)
+            .ok_or("jpeg: scale arithmetic overflow")?
+            / max_w as usize;
+        let sh = h
+            .checked_add(max_h as usize - 1)
+            .ok_or("jpeg: scale arithmetic overflow")?
+            / max_h as usize;
         sw.max(sh).max(1)
     };
     let out_w = (w / scale).max(1);
     let out_h = (h / scale).max(1);
-    let out_stride = (out_w + 7) / 8;
+    let out_stride = out_w.checked_add(7).ok_or("jpeg: output stride overflow")? / 8;
 
     let mcu_w = st.max_h as usize * 8;
     let mcu_h = st.max_v as usize * 8;
-    let mcus_x = (w + mcu_w - 1) / mcu_w;
-    let mcus_y = (h + mcu_h - 1) / mcu_h;
-    let row_w = mcus_x * mcu_w;
+    let mcus_x = w.checked_add(mcu_w - 1).ok_or("jpeg: MCU width overflow")? / mcu_w;
+    let mcus_y = h
+        .checked_add(mcu_h - 1)
+        .ok_or("jpeg: MCU height overflow")?
+        / mcu_h;
+    let row_w = mcus_x
+        .checked_mul(mcu_w)
+        .ok_or("jpeg: MCU row size overflow")?;
 
     if st.progressive {
         log::warn!(
@@ -831,25 +914,34 @@ fn decode_baseline<R: JpegRead>(
     // allocate buffers
 
     let mut y_row = Vec::new();
+    let y_row_len = row_w
+        .checked_mul(mcu_h)
+        .ok_or("jpeg: Y row size overflow")?;
     y_row
-        .try_reserve_exact(row_w * mcu_h)
+        .try_reserve_exact(y_row_len)
         .map_err(|_| "jpeg: OOM for y_row")?;
-    y_row.resize(row_w * mcu_h, 128u8);
+    y_row.resize(y_row_len, 128u8);
     let mut output = Vec::new();
+    let output_len = out_stride
+        .checked_mul(out_h)
+        .ok_or("jpeg: output size overflow")?;
     output
-        .try_reserve_exact(out_stride * out_h)
+        .try_reserve_exact(output_len)
         .map_err(|_| "jpeg: OOM for output")?;
-    output.resize(out_stride * out_h, 0u8);
+    output.resize(output_len, 0u8);
+    let err_len = out_w
+        .checked_add(2)
+        .ok_or("jpeg: dither buffer size overflow")?;
     let mut err_cur = Vec::new();
     err_cur
-        .try_reserve_exact(out_w + 2)
+        .try_reserve_exact(err_len)
         .map_err(|_| "jpeg: OOM for dither")?;
-    err_cur.resize(out_w + 2, 0i16);
+    err_cur.resize(err_len, 0i16);
     let mut err_nxt = Vec::new();
     err_nxt
-        .try_reserve_exact(out_w + 2)
+        .try_reserve_exact(err_len)
         .map_err(|_| "jpeg: OOM for dither")?;
-    err_nxt.resize(out_w + 2, 0i16);
+    err_nxt.resize(err_len, 0i16);
 
     let mut dc_pred = [0i32; MAX_COMP];
     let mut block = [0i32; 64];
@@ -905,7 +997,7 @@ fn decode_baseline<R: JpegRead>(
             mcu_cnt += 1;
 
             if st.restart_interval > 0
-                && mcu_cnt % st.restart_interval as u32 == 0
+                && mcu_cnt.is_multiple_of(st.restart_interval as u32)
                 && mcu_cnt < total_mcus
             {
                 reader.consume_restart()?;
@@ -919,7 +1011,7 @@ fn decode_baseline<R: JpegRead>(
             if src_y >= h || out_y >= out_h {
                 break;
             }
-            if src_y % scale != 0 {
+            if !src_y.is_multiple_of(scale) {
                 continue;
             }
             let row_off = py * row_w;
@@ -931,7 +1023,7 @@ fn decode_baseline<R: JpegRead>(
                 &mut err_cur,
                 &mut err_nxt,
                 out_row,
-            );
+            )?;
             out_y += 1;
             core::mem::swap(&mut err_cur, &mut err_nxt);
             err_nxt.fill(0);
@@ -987,14 +1079,18 @@ fn parse_markers(data: &[u8]) -> Result<Box<JpegState>, &'static str> {
             }
             M_EOI => return Err("jpeg: EOI before SOS"),
             _ => {
-                if pos + 2 > len {
+                if len - pos < 2 {
                     return Err("jpeg: truncated marker");
                 }
                 let seg = be_u16(data, pos) as usize;
-                if seg < 2 || pos + seg > len {
+                if seg < 2 {
                     return Err("jpeg: bad marker length");
                 }
-                pos += seg;
+                let end = pos.checked_add(seg).ok_or("jpeg: marker length overflow")?;
+                if end > len {
+                    return Err("jpeg: bad marker length");
+                }
+                pos = end;
             }
         }
     }
@@ -1006,15 +1102,24 @@ fn parse_sof(
     st: &mut JpegState,
     progressive: bool,
 ) -> Result<(), &'static str> {
-    if *pos + 2 > data.len() {
+    if data.len() - *pos < 2 {
         return Err("jpeg: SOF truncated");
     }
     let seg = be_u16(data, *pos) as usize;
     *pos += 2;
-    if *pos + seg - 2 > data.len() {
+    if seg < 2 {
+        return Err("jpeg: bad SOF length");
+    }
+    let end = (*pos)
+        .checked_add(seg - 2)
+        .ok_or("jpeg: SOF length overflow")?;
+    if end > data.len() {
         return Err("jpeg: SOF truncated");
     }
     let p = *pos;
+    if end - p < 6 {
+        return Err("jpeg: SOF too short");
+    }
     if data[p] != 8 {
         return Err("jpeg: only 8-bit precision");
     }
@@ -1025,7 +1130,11 @@ fn parse_sof(
     if st.num_comp == 0 || st.num_comp as usize > MAX_COMP {
         return Err("jpeg: bad component count");
     }
-    if p + 6 + st.num_comp as usize * 3 > data.len() {
+    let components_end = p
+        .checked_add(6)
+        .and_then(|v| v.checked_add(st.num_comp as usize * 3))
+        .ok_or("jpeg: SOF component length overflow")?;
+    if components_end > end {
         return Err("jpeg: SOF truncated");
     }
     let mut off = p + 6;
@@ -1044,16 +1153,19 @@ fn parse_sof(
         st.max_v = st.max_v.max(st.comp[i].v_samp);
         off += 3;
     }
-    *pos += seg - 2;
+    *pos = end;
     Ok(())
 }
 
 fn parse_dqt(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'static str> {
-    if *pos + 2 > data.len() {
+    if data.len() - *pos < 2 {
         return Err("jpeg: DQT truncated");
     }
     let seg = be_u16(data, *pos) as usize;
-    let end = *pos + seg;
+    if seg < 2 {
+        return Err("jpeg: bad DQT length");
+    }
+    let end = (*pos).checked_add(seg).ok_or("jpeg: DQT length overflow")?;
     *pos += 2;
     if end > data.len() {
         return Err("jpeg: DQT truncated");
@@ -1070,16 +1182,16 @@ fn parse_dqt(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'s
             if *pos + 64 > end {
                 return Err("jpeg: DQT truncated");
             }
-            for i in 0..64 {
-                st.qt[id][i] = data[*pos] as u16;
+            for slot in &mut st.qt[id] {
+                *slot = data[*pos] as u16;
                 *pos += 1;
             }
         } else {
             if *pos + 128 > end {
                 return Err("jpeg: DQT truncated");
             }
-            for i in 0..64 {
-                st.qt[id][i] = be_u16(data, *pos);
+            for slot in &mut st.qt[id] {
+                *slot = be_u16(data, *pos);
                 *pos += 2;
             }
         }
@@ -1089,11 +1201,14 @@ fn parse_dqt(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'s
 }
 
 fn parse_dht(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'static str> {
-    if *pos + 2 > data.len() {
+    if data.len() - *pos < 2 {
         return Err("jpeg: DHT truncated");
     }
     let seg = be_u16(data, *pos) as usize;
-    let end = *pos + seg;
+    if seg < 2 {
+        return Err("jpeg: bad DHT length");
+    }
+    let end = (*pos).checked_add(seg).ok_or("jpeg: DHT length overflow")?;
     *pos += 2;
     if end > data.len() {
         return Err("jpeg: DHT truncated");
@@ -1109,6 +1224,9 @@ fn parse_dht(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'s
         if id >= 4 {
             return Err("jpeg: DHT id out of range");
         }
+        if class > 1 {
+            return Err("jpeg: DHT class out of range");
+        }
         let mut bits = [0u8; 16];
         bits.copy_from_slice(&data[*pos..*pos + 16]);
         *pos += 16;
@@ -1119,10 +1237,10 @@ fn parse_dht(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'s
         let vals = &data[*pos..*pos + total];
         *pos += total;
         if class == 0 {
-            build_huff_table(&mut st.dc_huff[id], &bits, vals);
+            build_huff_table(&mut st.dc_huff[id], &bits, vals)?;
             st.dc_ok[id] = true;
         } else {
-            build_huff_table(&mut st.ac_huff[id], &bits, vals);
+            build_huff_table(&mut st.ac_huff[id], &bits, vals)?;
             st.ac_ok[id] = true;
         }
     }
@@ -1130,8 +1248,11 @@ fn parse_dht(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'s
 }
 
 fn parse_dri(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'static str> {
-    if *pos + 4 > data.len() {
+    if data.len() - *pos < 4 {
         return Err("jpeg: DRI truncated");
+    }
+    if be_u16(data, *pos) != 4 {
+        return Err("jpeg: bad DRI length");
     }
     *pos += 2;
     st.restart_interval = be_u16(data, *pos);
@@ -1140,18 +1261,32 @@ fn parse_dri(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'s
 }
 
 fn parse_sos(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'static str> {
-    if *pos + 2 > data.len() {
+    if data.len() - *pos < 2 {
         return Err("jpeg: SOS truncated");
     }
     let seg = be_u16(data, *pos) as usize;
-    if *pos + seg > data.len() {
+    if seg < 2 {
+        return Err("jpeg: bad SOS length");
+    }
+    let end = (*pos).checked_add(seg).ok_or("jpeg: SOS length overflow")?;
+    if end > data.len() {
         return Err("jpeg: SOS truncated");
     }
     *pos += 2;
+    if *pos >= end {
+        return Err("jpeg: SOS truncated");
+    }
     st.scan_num_comp = data[*pos];
     *pos += 1;
     if st.scan_num_comp == 0 || st.scan_num_comp > st.num_comp {
         return Err("jpeg: bad SOS component count");
+    }
+    let component_end = (*pos)
+        .checked_add(st.scan_num_comp as usize * 2)
+        .and_then(|v| v.checked_add(3))
+        .ok_or("jpeg: SOS component length overflow")?;
+    if component_end > end {
+        return Err("jpeg: SOS truncated");
     }
     for sci in 0..st.scan_num_comp as usize {
         let cs = data[*pos];
@@ -1175,14 +1310,21 @@ fn parse_sos(data: &[u8], pos: &mut usize, st: &mut JpegState) -> Result<(), &'s
     st.scan_se = data[*pos + 1].min(63);
     let ah_al = data[*pos + 2];
     st.scan_al = ah_al & 0x0F;
-    *pos += 3;
+    *pos = component_end;
     Ok(())
 }
 
 // Huffman table construction
 
-fn build_huff_table(table: &mut HuffTable, bits: &[u8; 16], vals: &[u8]) {
+fn build_huff_table(
+    table: &mut HuffTable,
+    bits: &[u8; 16],
+    vals: &[u8],
+) -> Result<(), &'static str> {
     let total: usize = bits.iter().map(|&b| b as usize).sum();
+    if total > 256 || vals.len() < total {
+        return Err("jpeg: Huffman table value overflow");
+    }
     table.values[..total].copy_from_slice(&vals[..total]);
     table.lut.fill((0, 0));
     table.maxcode.fill(-1);
@@ -1193,6 +1335,12 @@ fn build_huff_table(table: &mut HuffTable, bits: &[u8; 16], vals: &[u8]) {
     for bl in 1..=16usize {
         let cnt = bits[bl - 1] as usize;
         if cnt > 0 {
+            let next_code = code
+                .checked_add(cnt as u32)
+                .ok_or("jpeg: Huffman code overflow")?;
+            if next_code > (1u32 << bl) {
+                return Err("jpeg: oversubscribed Huffman table");
+            }
             table.valptr[bl] = si;
             table.mincode[bl] = code as i32;
             for _ in 0..cnt {
@@ -1206,12 +1354,15 @@ fn build_huff_table(table: &mut HuffTable, bits: &[u8; 16], vals: &[u8]) {
                     }
                 }
                 si += 1;
-                code += 1;
+                code = code.checked_add(1).ok_or("jpeg: Huffman code overflow")?;
             }
-            table.maxcode[bl] = (code - 1) as i32;
+            table.maxcode[bl] = (next_code - 1) as i32;
         }
-        code <<= 1;
+        if bl < 16 {
+            code = code.checked_shl(1).ok_or("jpeg: Huffman code overflow")?;
+        }
     }
+    Ok(())
 }
 
 // Huffman decode
@@ -1229,6 +1380,9 @@ fn huff_decode<R: JpegRead>(r: &mut BitReader<R>, t: &HuffTable) -> Result<u8, &
         if t.maxcode[bl as usize] >= 0 && code <= t.maxcode[bl as usize] {
             r.drop_bits(bl);
             let idx = t.valptr[bl as usize] as i32 + code - t.mincode[bl as usize];
+            if idx < 0 || idx as usize >= t.values.len() {
+                return Err("jpeg: Huffman value index out of range");
+            }
             return Ok(t.values[idx as usize]);
         }
     }
@@ -1247,6 +1401,7 @@ fn extend(bits: u32, size: u8) -> i32 {
 
 // block decode (Y) / skip (non-Y)
 
+#[allow(clippy::too_many_arguments)]
 fn decode_block<R: JpegRead>(
     r: &mut BitReader<R>,
     dc_ht: &HuffTable,
@@ -1265,9 +1420,9 @@ fn decode_block<R: JpegRead>(
             return Err("jpeg: DC size > 11");
         }
         let bits = r.read_bits(dc_size)?;
-        *dc_pred += extend(bits, dc_size);
+        *dc_pred = dc_pred.wrapping_add(extend(bits, dc_size));
     }
-    blk[0] = ((*dc_pred) << al).wrapping_mul(qt[0] as i32);
+    blk[0] = dc_pred.wrapping_shl(al as u32).wrapping_mul(qt[0] as i32);
 
     if se > 0 {
         let mut k: usize = 1;
@@ -1288,7 +1443,7 @@ fn decode_block<R: JpegRead>(
                 }
                 let bits = r.read_bits(size)?;
                 let val = extend(bits, size);
-                blk[ZZ[k]] = (val << al).wrapping_mul(qt[k] as i32);
+                blk[ZZ[k]] = val.wrapping_shl(al as u32).wrapping_mul(qt[k] as i32);
                 k += 1;
             }
         }
@@ -1309,7 +1464,7 @@ fn skip_block<R: JpegRead>(
             return Err("jpeg: DC size > 11");
         }
         let bits = r.read_bits(dc_size)?;
-        *dc_pred += extend(bits, dc_size);
+        *dc_pred = dc_pred.wrapping_add(extend(bits, dc_size));
     }
     if se > 0 {
         let mut k: usize = 1;
@@ -1343,42 +1498,47 @@ fn idct(block: &[i32; 64], out: &mut [u8; 64]) {
         let (d4, d5, d6, d7) = (block[b + 4], block[b + 5], block[b + 6], block[b + 7]);
 
         if d1 == 0 && d2 == 0 && d3 == 0 && d4 == 0 && d5 == 0 && d6 == 0 && d7 == 0 {
-            let dc = d0 << P1;
+            let dc = d0.wrapping_shl(P1 as u32);
             ws[b..b + 8].fill(dc);
             continue;
         }
 
-        let z1 = (d2 + d6).wrapping_mul(F0541);
-        let tmp2 = z1 + d6.wrapping_mul(-F1847);
-        let tmp3 = z1 + d2.wrapping_mul(F0765);
-        let tmp0 = (d0 + d4) << CB;
-        let tmp1 = (d0 - d4) << CB;
-        let (t10, t13) = (tmp0 + tmp3, tmp0 - tmp3);
-        let (t11, t12) = (tmp1 + tmp2, tmp1 - tmp2);
+        let z1 = d2.wrapping_add(d6).wrapping_mul(F0541);
+        let tmp2 = z1.wrapping_add(d6.wrapping_mul(-F1847));
+        let tmp3 = z1.wrapping_add(d2.wrapping_mul(F0765));
+        let tmp0 = d0.wrapping_add(d4).wrapping_shl(CB as u32);
+        let tmp1 = d0.wrapping_sub(d4).wrapping_shl(CB as u32);
+        let (t10, t13) = (tmp0.wrapping_add(tmp3), tmp0.wrapping_sub(tmp3));
+        let (t11, t12) = (tmp1.wrapping_add(tmp2), tmp1.wrapping_sub(tmp2));
 
-        let (zz1, zz2, zz3, zz4) = (d7 + d1, d5 + d3, d7 + d3, d5 + d1);
-        let z5 = (zz3 + zz4).wrapping_mul(F1175);
+        let (zz1, zz2, zz3, zz4) = (
+            d7.wrapping_add(d1),
+            d5.wrapping_add(d3),
+            d7.wrapping_add(d3),
+            d5.wrapping_add(d1),
+        );
+        let z5 = zz3.wrapping_add(zz4).wrapping_mul(F1175);
         let mut o0 = d7.wrapping_mul(F0298);
         let mut o1 = d5.wrapping_mul(F2053);
         let mut o2 = d3.wrapping_mul(F3072);
         let mut o3 = d1.wrapping_mul(F1501);
         let (s1, s2) = (zz1.wrapping_mul(-F0899), zz2.wrapping_mul(-F2562));
-        let s3 = zz3.wrapping_mul(-F1961) + z5;
-        let s4 = zz4.wrapping_mul(-F0390) + z5;
-        o0 += s1 + s3;
-        o1 += s2 + s4;
-        o2 += s2 + s3;
-        o3 += s1 + s4;
+        let s3 = zz3.wrapping_mul(-F1961).wrapping_add(z5);
+        let s4 = zz4.wrapping_mul(-F0390).wrapping_add(z5);
+        o0 = o0.wrapping_add(s1.wrapping_add(s3));
+        o1 = o1.wrapping_add(s2.wrapping_add(s4));
+        o2 = o2.wrapping_add(s2.wrapping_add(s3));
+        o3 = o3.wrapping_add(s1.wrapping_add(s4));
 
         let sh = CB - P1;
-        ws[b] = descale(t10 + o3, sh);
-        ws[b + 7] = descale(t10 - o3, sh);
-        ws[b + 1] = descale(t11 + o2, sh);
-        ws[b + 6] = descale(t11 - o2, sh);
-        ws[b + 2] = descale(t12 + o1, sh);
-        ws[b + 5] = descale(t12 - o1, sh);
-        ws[b + 3] = descale(t13 + o0, sh);
-        ws[b + 4] = descale(t13 - o0, sh);
+        ws[b] = descale(t10.wrapping_add(o3), sh);
+        ws[b + 7] = descale(t10.wrapping_sub(o3), sh);
+        ws[b + 1] = descale(t11.wrapping_add(o2), sh);
+        ws[b + 6] = descale(t11.wrapping_sub(o2), sh);
+        ws[b + 2] = descale(t12.wrapping_add(o1), sh);
+        ws[b + 5] = descale(t12.wrapping_sub(o1), sh);
+        ws[b + 3] = descale(t13.wrapping_add(o0), sh);
+        ws[b + 4] = descale(t13.wrapping_sub(o0), sh);
     }
 
     for col in 0..8 {
@@ -1386,7 +1546,7 @@ fn idct(block: &[i32; 64], out: &mut [u8; 64]) {
         let (d4, d5, d6, d7) = (ws[col + 32], ws[col + 40], ws[col + 48], ws[col + 56]);
 
         if d1 == 0 && d2 == 0 && d3 == 0 && d4 == 0 && d5 == 0 && d6 == 0 && d7 == 0 {
-            let v = clamp(descale(d0, P1 + 3) + 128);
+            let v = clamp(descale(d0, P1 + 3).wrapping_add(128));
             out[col] = v;
             out[col + 8] = v;
             out[col + 16] = v;
@@ -1398,37 +1558,42 @@ fn idct(block: &[i32; 64], out: &mut [u8; 64]) {
             continue;
         }
 
-        let z1 = (d2 + d6).wrapping_mul(F0541);
-        let tmp2 = z1 + d6.wrapping_mul(-F1847);
-        let tmp3 = z1 + d2.wrapping_mul(F0765);
-        let tmp0 = (d0 + d4) << CB;
-        let tmp1 = (d0 - d4) << CB;
-        let (t10, t13) = (tmp0 + tmp3, tmp0 - tmp3);
-        let (t11, t12) = (tmp1 + tmp2, tmp1 - tmp2);
+        let z1 = d2.wrapping_add(d6).wrapping_mul(F0541);
+        let tmp2 = z1.wrapping_add(d6.wrapping_mul(-F1847));
+        let tmp3 = z1.wrapping_add(d2.wrapping_mul(F0765));
+        let tmp0 = d0.wrapping_add(d4).wrapping_shl(CB as u32);
+        let tmp1 = d0.wrapping_sub(d4).wrapping_shl(CB as u32);
+        let (t10, t13) = (tmp0.wrapping_add(tmp3), tmp0.wrapping_sub(tmp3));
+        let (t11, t12) = (tmp1.wrapping_add(tmp2), tmp1.wrapping_sub(tmp2));
 
-        let (zz1, zz2, zz3, zz4) = (d7 + d1, d5 + d3, d7 + d3, d5 + d1);
-        let z5 = (zz3 + zz4).wrapping_mul(F1175);
+        let (zz1, zz2, zz3, zz4) = (
+            d7.wrapping_add(d1),
+            d5.wrapping_add(d3),
+            d7.wrapping_add(d3),
+            d5.wrapping_add(d1),
+        );
+        let z5 = zz3.wrapping_add(zz4).wrapping_mul(F1175);
         let mut o0 = d7.wrapping_mul(F0298);
         let mut o1 = d5.wrapping_mul(F2053);
         let mut o2 = d3.wrapping_mul(F3072);
         let mut o3 = d1.wrapping_mul(F1501);
         let (s1, s2) = (zz1.wrapping_mul(-F0899), zz2.wrapping_mul(-F2562));
-        let s3 = zz3.wrapping_mul(-F1961) + z5;
-        let s4 = zz4.wrapping_mul(-F0390) + z5;
-        o0 += s1 + s3;
-        o1 += s2 + s4;
-        o2 += s2 + s3;
-        o3 += s1 + s4;
+        let s3 = zz3.wrapping_mul(-F1961).wrapping_add(z5);
+        let s4 = zz4.wrapping_mul(-F0390).wrapping_add(z5);
+        o0 = o0.wrapping_add(s1.wrapping_add(s3));
+        o1 = o1.wrapping_add(s2.wrapping_add(s4));
+        o2 = o2.wrapping_add(s2.wrapping_add(s3));
+        o3 = o3.wrapping_add(s1.wrapping_add(s4));
 
         let sh = CB + P1 + 3;
-        out[col] = clamp(descale(t10 + o3, sh) + 128);
-        out[col + 56] = clamp(descale(t10 - o3, sh) + 128);
-        out[col + 8] = clamp(descale(t11 + o2, sh) + 128);
-        out[col + 48] = clamp(descale(t11 - o2, sh) + 128);
-        out[col + 16] = clamp(descale(t12 + o1, sh) + 128);
-        out[col + 40] = clamp(descale(t12 - o1, sh) + 128);
-        out[col + 24] = clamp(descale(t13 + o0, sh) + 128);
-        out[col + 32] = clamp(descale(t13 - o0, sh) + 128);
+        out[col] = clamp(descale(t10.wrapping_add(o3), sh).wrapping_add(128));
+        out[col + 56] = clamp(descale(t10.wrapping_sub(o3), sh).wrapping_add(128));
+        out[col + 8] = clamp(descale(t11.wrapping_add(o2), sh).wrapping_add(128));
+        out[col + 48] = clamp(descale(t11.wrapping_sub(o2), sh).wrapping_add(128));
+        out[col + 16] = clamp(descale(t12.wrapping_add(o1), sh).wrapping_add(128));
+        out[col + 40] = clamp(descale(t12.wrapping_sub(o1), sh).wrapping_add(128));
+        out[col + 24] = clamp(descale(t13.wrapping_add(o0), sh).wrapping_add(128));
+        out[col + 32] = clamp(descale(t13.wrapping_sub(o0), sh).wrapping_add(128));
     }
 }
 
@@ -1443,29 +1608,46 @@ fn dither_row_grey(
     err_cur: &mut [i16],
     err_nxt: &mut [i16],
     out_row: &mut [u8],
-) {
+) -> Result<(), &'static str> {
+    let err_len = out_w
+        .checked_add(2)
+        .ok_or("jpeg: dither buffer size overflow")?;
+    let out_len = out_w
+        .checked_add(7)
+        .ok_or("jpeg: dither output size overflow")?
+        / 8;
+    if err_cur.len() < err_len || err_nxt.len() < err_len || out_row.len() < out_len {
+        return Err("jpeg: dither buffer too short");
+    }
+
     for ox in 0..out_w {
-        let sx = ox * scale;
-        let g = row[sx] as i16;
-        let val = (g + err_cur[ox + 1]).clamp(0, 255);
+        let sx = ox
+            .checked_mul(scale)
+            .ok_or("jpeg: source pixel offset overflow")?;
+        let g = row
+            .get(sx)
+            .copied()
+            .ok_or("jpeg: source pixel outside MCU row")? as i16;
+        let val = g.saturating_add(err_cur[ox + 1]).clamp(0, 255);
         let black = val < 128;
         let q = if black { 0i16 } else { 255 };
         let e = val - q;
         if black {
             out_row[ox / 8] |= 1 << (7 - (ox & 7));
         }
-        err_cur[ox + 2] += e * 7 / 16;
-        err_nxt[ox] += e * 3 / 16;
-        err_nxt[ox + 1] += e * 5 / 16;
-        err_nxt[ox + 2] += e / 16;
+        err_cur[ox + 2] = err_cur[ox + 2].saturating_add(e * 7 / 16);
+        err_nxt[ox] = err_nxt[ox].saturating_add(e * 3 / 16);
+        err_nxt[ox + 1] = err_nxt[ox + 1].saturating_add(e * 5 / 16);
+        err_nxt[ox + 2] = err_nxt[ox + 2].saturating_add(e / 16);
     }
+    Ok(())
 }
 
 // helpers
 
 #[inline]
 fn descale(x: i32, n: i32) -> i32 {
-    (x + (1 << (n - 1))) >> n
+    (x.wrapping_add(1 << (n - 1))) >> n
 }
 
 #[inline]
@@ -1476,4 +1658,63 @@ fn clamp(x: i32) -> u8 {
 #[inline]
 fn be_u16(d: &[u8], o: usize) -> u16 {
     u16::from_be_bytes([d[o], d[o + 1]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn zero_fit_bounds_are_rejected_before_parsing() {
+        assert_eq!(
+            decode_jpeg_fit(&[], 0, 1).unwrap_err(),
+            "jpeg: max_w and max_h must be non-zero"
+        );
+        assert_eq!(
+            decode_jpeg_fit(&[], 1, 0).unwrap_err(),
+            "jpeg: max_w and max_h must be non-zero"
+        );
+    }
+
+    #[test]
+    fn zero_streaming_bounds_do_not_call_reader() {
+        let result = decode_jpeg_streaming(
+            |_, _| -> Result<usize, &'static str> {
+                panic!("reader called before bounds validation")
+            },
+            0,
+            0,
+            0,
+            1,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "jpeg: max_w and max_h must be non-zero"
+        );
+    }
+
+    #[test]
+    fn malformed_sof_length_returns_error() {
+        let data = [0xFF, M_SOI, 0xFF, M_SOF0, 0x00, 0x01];
+        assert_eq!(parse_markers(&data).err(), Some("jpeg: bad SOF length"));
+    }
+
+    #[test]
+    fn malformed_dht_class_returns_error() {
+        let mut data = Vec::from([0xFF, M_SOI, 0xFF, M_DHT]);
+        data.extend_from_slice(&[0x00, 0x13, 0x20]);
+        data.extend_from_slice(&[0; 16]);
+        assert_eq!(
+            parse_markers(&data).err(),
+            Some("jpeg: DHT class out of range")
+        );
+    }
+
+    #[test]
+    fn idct_extreme_coefficients_do_not_overflow() {
+        let block = [i32::MAX; 64];
+        let mut output = [0u8; 64];
+        idct(&block, &mut output);
+    }
 }

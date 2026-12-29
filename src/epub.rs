@@ -4,6 +4,7 @@
 //! manifest (`id` → `href`), and a spine (ordered `idref`s). Spine
 //! references are resolved through the manifest to ZIP entry indices.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::xml;
@@ -161,6 +162,21 @@ impl EpubToc {
         }
     }
 
+    /// Create a new, empty table of contents directly on the heap without
+    /// staging the ~13 KB array on the call stack. Returns `None` on OOM.
+    pub fn new_boxed() -> Option<Box<Self>> {
+        let layout = core::alloc::Layout::new::<Self>();
+        let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut Self };
+        if ptr.is_null() {
+            return None;
+        }
+        let mut toc = unsafe { Box::from_raw(ptr) };
+        for entry in toc.entries.iter_mut() {
+            entry.spine_idx = 0xFFFF;
+        }
+        Some(toc)
+    }
+
     /// Remove all entries.
     pub fn clear(&mut self) {
         self.count = 0;
@@ -284,9 +300,11 @@ pub fn parse_opf(
 
     let mut idref_locs = [IdrefLoc { start: 0, len: 0 }; MAX_SPINE];
     let mut idref_count: usize = 0;
+    let mut spine_overflow = false;
 
     xml::for_each_tag(opf, b"itemref", |tag_bytes| {
         if idref_count >= MAX_SPINE {
+            spine_overflow = true;
             return;
         }
         if let Some(idref) = xml::get_attr(tag_bytes, b"idref") {
@@ -300,6 +318,10 @@ pub fn parse_opf(
             }
         }
     });
+
+    if spine_overflow {
+        return Err("epub: spine exceeds supported limit");
+    }
 
     // phase 2: for each idref, scan manifest for matching <item> and resolve href
     let mut path_buf = [0u8; 512];
@@ -327,21 +349,72 @@ pub fn parse_opf(
             let full_len = resolve_path(opf_dir, href_str, &mut path_buf);
             let full_path = core::str::from_utf8(&path_buf[..full_len]).unwrap_or("");
 
-            if let Some(idx) = zip.find(full_path).or_else(|| zip.find_icase(full_path))
-                && (spine.count as usize) < MAX_SPINE
-            {
-                spine.items[spine.count as usize] = idx as u16;
-                spine.count += 1;
+            if let Some(idx) = zip.find(full_path).or_else(|| zip.find_icase(full_path)) {
+                if (spine.count as usize) < MAX_SPINE {
+                    spine.items[spine.count as usize] = idx as u16;
+                    spine.count += 1;
+                } else {
+                    spine_overflow = true;
+                }
             }
             found = true;
         });
     }
 
+    if spine_overflow {
+        return Err("epub: spine exceeds supported limit");
+    }
     if spine.count == 0 {
         return Err("epub: spine is empty after resolution");
     }
 
     Ok(())
+}
+
+/// Find the cover image declared by EPUB 3 manifest properties or EPUB 2 metadata.
+///
+/// Undeclared images are not treated as covers.
+pub fn find_cover_image(opf: &[u8], opf_dir: &str, zip: &ZipIndex) -> Option<usize> {
+    let mut cover_id = None;
+    xml::for_each_tag(opf, b"meta", |tag| {
+        if cover_id.is_none()
+            && xml::get_attr(tag, b"name").is_some_and(|name| name.eq_ignore_ascii_case(b"cover"))
+        {
+            cover_id = xml::get_attr(tag, b"content");
+        }
+    });
+
+    let mut modern_href = None;
+    let mut legacy_href = None;
+    xml::for_each_tag(opf, b"item", |tag| {
+        let Some(href) = xml::get_attr(tag, b"href") else {
+            return;
+        };
+        if xml::get_attr(tag, b"properties").is_some_and(|properties| {
+            properties
+                .split(u8::is_ascii_whitespace)
+                .any(|property| property == b"cover-image")
+        }) {
+            modern_href.get_or_insert(href);
+        }
+        if cover_id.is_some() && xml::get_attr(tag, b"id") == cover_id {
+            legacy_href.get_or_insert(href);
+        }
+    });
+
+    let mut path_buf = [0; 512];
+    for href in [modern_href, legacy_href].into_iter().flatten() {
+        let decoded = percent_decode(href);
+        let Ok(href) = core::str::from_utf8(&decoded) else {
+            continue;
+        };
+        let len = resolve_path(opf_dir, href, &mut path_buf);
+        let path = core::str::from_utf8(&path_buf[..len]).ok()?;
+        if let Some(index) = zip.find(path).or_else(|| zip.find_icase(path)) {
+            return Some(index);
+        }
+    }
+    None
 }
 
 // locate TOC in ZIP: EPUB 3 nav first, EPUB 2 NCX fallback
@@ -359,14 +432,13 @@ pub fn find_toc_source(opf: &[u8], opf_dir: &str, zip: &ZipIndex) -> Option<TocS
         if nav_href_len > 0 {
             return;
         }
-        if let Some(props) = xml::get_attr(tag_bytes, b"properties") {
-            if props.split(|&b| b == b' ').any(|w| w == b"nav") {
-                if let Some(href) = xml::get_attr(tag_bytes, b"href") {
-                    let n = href.len().min(nav_href_buf.len());
-                    nav_href_buf[..n].copy_from_slice(&href[..n]);
-                    nav_href_len = n;
-                }
-            }
+        if let Some(props) = xml::get_attr(tag_bytes, b"properties")
+            && props.split(|&b| b == b' ').any(|w| w == b"nav")
+            && let Some(href) = xml::get_attr(tag_bytes, b"href")
+        {
+            let n = href.len().min(nav_href_buf.len());
+            nav_href_buf[..n].copy_from_slice(&href[..n]);
+            nav_href_len = n;
         }
     });
 
@@ -403,14 +475,13 @@ pub fn find_toc_source(opf: &[u8], opf_dir: &str, zip: &ZipIndex) -> Option<TocS
             if ncx_href_len > 0 {
                 return;
             }
-            if let Some(id) = xml::get_attr(tag_bytes, b"id") {
-                if id == target_id {
-                    if let Some(href) = xml::get_attr(tag_bytes, b"href") {
-                        let n = href.len().min(ncx_href_buf.len());
-                        ncx_href_buf[..n].copy_from_slice(&href[..n]);
-                        ncx_href_len = n;
-                    }
-                }
+            if let Some(id) = xml::get_attr(tag_bytes, b"id")
+                && id == target_id
+                && let Some(href) = xml::get_attr(tag_bytes, b"href")
+            {
+                let n = href.len().min(ncx_href_buf.len());
+                ncx_href_buf[..n].copy_from_slice(&href[..n]);
+                ncx_href_len = n;
             }
         });
 
@@ -436,14 +507,13 @@ pub fn find_toc_source(opf: &[u8], opf_dir: &str, zip: &ZipIndex) -> Option<TocS
         if ncx_fb_len > 0 {
             return;
         }
-        if let Some(mt) = xml::get_attr(tag_bytes, b"media-type") {
-            if mt == b"application/x-dtbncx+xml" {
-                if let Some(href) = xml::get_attr(tag_bytes, b"href") {
-                    let n = href.len().min(ncx_fb_href.len());
-                    ncx_fb_href[..n].copy_from_slice(&href[..n]);
-                    ncx_fb_len = n;
-                }
-            }
+        if let Some(mt) = xml::get_attr(tag_bytes, b"media-type")
+            && mt == b"application/x-dtbncx+xml"
+            && let Some(href) = xml::get_attr(tag_bytes, b"href")
+        {
+            let n = href.len().min(ncx_fb_href.len());
+            ncx_fb_href[..n].copy_from_slice(&href[..n]);
+            ncx_fb_len = n;
         }
     });
 
@@ -765,8 +835,8 @@ fn href_to_spine_idx(
         // fragment-only href (e.g. "#chapter1"): resolve against the
         // document's own zip entry so it can map to a spine index.
         if let Some(zi) = self_zip_idx {
-            for i in 0..spine.len() {
-                if spine.items[i] as usize == zi {
+            for (i, &item) in spine.items[..spine.len()].iter().enumerate() {
+                if item as usize == zi {
                     return i as u16;
                 }
             }
@@ -807,8 +877,8 @@ fn href_to_spine_idx(
     };
 
     // 3. map zip entry index to spine position
-    for i in 0..spine.len() {
-        if spine.items[i] as usize == zip_idx {
+    for (i, &item) in spine.items[..spine.len()].iter().enumerate() {
+        if item as usize == zip_idx {
             return i as u16;
         }
     }
@@ -821,9 +891,8 @@ fn href_to_spine_idx(
         .next()
         .unwrap_or(b"");
     if !target_fname.is_empty() {
-        for i in 0..spine.len() {
-            let se = spine.items[i] as usize;
-            let se_name = zip.entry_name(se).as_bytes();
+        for (i, &item) in spine.items[..spine.len()].iter().enumerate() {
+            let se_name = zip.entry_name(item as usize).as_bytes();
             let se_fname = se_name.rsplit(|&b| b == b'/').next().unwrap_or(se_name);
             if se_fname.eq_ignore_ascii_case(target_fname) {
                 return i as u16;
@@ -983,6 +1052,68 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    fn index(names: &[&str]) -> ZipIndex {
+        let mut directory = Vec::new();
+        for name in names {
+            let mut header = [0; 46];
+            header[..4].copy_from_slice(b"PK\x01\x02");
+            header[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            directory.extend_from_slice(&header);
+            directory.extend_from_slice(name.as_bytes());
+        }
+        let mut zip = ZipIndex::new();
+        zip.parse_central_directory(&directory).unwrap();
+        zip
+    }
+
+    #[test]
+    fn toc_new_boxed_initialises_unresolved_entries_directly_on_heap() {
+        let toc = EpubToc::new_boxed().unwrap();
+        assert_eq!(toc.len(), 0);
+        assert!(toc.entries.iter().all(|e| e.spine_idx == 0xFFFF));
+    }
+
+    #[test]
+    fn epub2_cover_metadata_selects_the_referenced_image_not_the_first_picture() {
+        let zip = index(&["OPS/Images/diagram.png", "OPS/Images/cover.gif"]);
+        let opf = br#"<package><metadata><opf:meta name="cover" content="front"/></metadata>
+                <manifest><item id="diagram" href="Images/diagram.png"/>
+                <item id="front" href="Images/cover.gif" media-type="image/jpeg"/></manifest></package>"#;
+        assert_eq!(find_cover_image(opf, "OPS", &zip), Some(1));
+    }
+
+    #[test]
+    fn epub3_cover_properties_take_priority_and_resolve_whitespace_percent_encoding_and_case() {
+        let zip = index(&["OPS/old.png", "OPS/Images/cover art.gif"]);
+        let opf = br#"<package><metadata><meta name="cover" content="old"/></metadata>
+                <manifest><item id="old" href="../old.png"/>
+                <item id="new" href="../Images/cover%20art.GIF#front" properties="remote-resources
+                    cover-image scripted"/></manifest></package>"#;
+        assert_eq!(find_cover_image(opf, "OPS/Text", &zip), Some(1));
+    }
+
+    #[test]
+    fn absent_or_broken_cover_metadata_does_not_promote_an_unrelated_image() {
+        let zip = index(&["OPS/picture.png"]);
+        let opf = br#"<package><metadata><meta name="cover" content="missing"/></metadata>
+                <manifest><item id="picture" href="picture.png" properties="cover-image-extra"/>
+                <item id="cover" href="missing.png" properties="cover-image"/></manifest></package>"#;
+        assert_eq!(find_cover_image(opf, "OPS", &zip), None);
+        assert_eq!(
+            find_cover_image(
+                b"<manifest><item href=\"picture.png\"/></manifest>",
+                "OPS",
+                &zip
+            ),
+            None
+        );
     }
 }
 

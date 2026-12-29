@@ -14,7 +14,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::html_strip::HtmlStripStream;
-use crate::zip::{ZipEntry, ZipIndex, METHOD_DEFLATE, METHOD_STORED};
+use crate::zip::{METHOD_DEFLATE, METHOD_STORED, ZipEntry, ZipIndex, validate_local_header};
 
 const CACHE_MAGIC: u32 = 0x504C_5043; // "PLPC"
 const CACHE_VERSION: u8 = 2;
@@ -241,11 +241,11 @@ pub fn parse_chapter_table(
     if buf.len() < needed {
         return Err("cache: chapter table truncated");
     }
-    for i in 0..count {
+    for (i, slot) in out.iter_mut().enumerate().take(count) {
         let base = i * CHAPTER_ENTRY_SIZE;
         let offset = u32::from_le_bytes([buf[base], buf[base + 1], buf[base + 2], buf[base + 3]]);
         let size = u32::from_le_bytes([buf[base + 4], buf[base + 5], buf[base + 6], buf[base + 7]]);
-        out[i] = (offset, size);
+        *slot = (offset, size);
     }
     Ok(())
 }
@@ -285,9 +285,9 @@ pub fn parse_image_index(buf: &[u8], out: &mut [ImageIndexEntry]) -> Result<usiz
     if buf.len() < needed || count > out.len() {
         return Err("cache: image index truncated or too large");
     }
-    for i in 0..count {
+    for (i, slot) in out.iter_mut().enumerate().take(count) {
         let base = 2 + i * IMAGE_ENTRY_SIZE;
-        out[i] = ImageIndexEntry {
+        *slot = ImageIndexEntry {
             path_hash: u32::from_le_bytes([buf[base], buf[base + 1], buf[base + 2], buf[base + 3]]),
             offset: u32::from_le_bytes([
                 buf[base + 4],
@@ -466,10 +466,9 @@ pub fn parse_cache_meta(
         return Err("cache: output slice too small");
     }
 
-    for i in 0..count {
+    for (i, slot) in chapter_sizes_out.iter_mut().enumerate().take(count) {
         let off = META_HEADER + i * 4;
-        chapter_sizes_out[i] =
-            u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+        *slot = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
     }
 
     Ok(count)
@@ -491,9 +490,26 @@ pub fn stream_strip_entry<E>(
 ) -> Result<u32, &'static str> {
     // skip local file header to reach entry data
     let mut header = [0u8; 30];
-    read_fn(local_offset, &mut header).map_err(|_| "cache: read local header failed")?;
+    read_all_at(
+        local_offset,
+        &mut header,
+        &mut read_fn,
+        "cache: read local header failed",
+    )?;
+    if u32::from_le_bytes([header[0], header[1], header[2], header[3]]) != 0x0403_4B50 {
+        return Err("cache: bad local header signature");
+    }
+    validate_local_header(&header, entry)?;
     let skip = ZipIndex::local_header_data_skip(&header)?;
-    let data_offset = local_offset + skip;
+    let data_offset = local_offset
+        .checked_add(skip)
+        .ok_or("cache: local header data offset overflows u32")?;
+    data_offset
+        .checked_add(entry.comp_size)
+        .ok_or("cache: entry data range overflows u32")?;
+    if entry.method == METHOD_STORED && entry.comp_size != entry.uncomp_size {
+        return Err("cache: stored entry size mismatch");
+    }
 
     match entry.method {
         METHOD_STORED => stream_stored(entry, data_offset, &mut read_fn, &mut output_fn),
@@ -522,13 +538,20 @@ fn stream_stored<E>(
     log::info!("cache: streaming stored entry ({} bytes)", size);
 
     while remaining > 0 {
-        let want = (remaining as usize).min(READ_BUF_SIZE);
+        let want = usize::try_from(remaining)
+            .map_err(|_| "cache: stored entry size does not fit target")?
+            .min(READ_BUF_SIZE);
         let n =
             read_fn(file_pos, &mut read_buf[..want]).map_err(|_| "cache: read failed (stored)")?;
         if n == 0 {
             return Err("cache: unexpected EOF in stored entry");
         }
-        file_pos += n as u32;
+        if n > want {
+            return Err("cache: read callback returned oversized count");
+        }
+        file_pos = file_pos
+            .checked_add(n as u32)
+            .ok_or("cache: stored read offset overflows u32")?;
         remaining -= n as u32;
 
         feed_and_flush(
@@ -546,7 +569,9 @@ fn stream_stored<E>(
     strip_pos += trailing;
     if strip_pos > 0 {
         output_fn(&strip_buf[..strip_pos])?;
-        total_written += strip_pos as u32;
+        total_written = total_written
+            .checked_add(strip_pos as u32)
+            .ok_or("cache: output size overflow")?;
     }
 
     Ok(total_written)
@@ -559,10 +584,11 @@ fn stream_deflate<E>(
     read_fn: &mut impl FnMut(u32, &mut [u8]) -> Result<usize, E>,
     output_fn: &mut impl FnMut(&[u8]) -> Result<(), &'static str>,
 ) -> Result<u32, &'static str> {
-    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
     use miniz_oxide::inflate::TINFLStatus;
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
-    let comp_size = entry.comp_size as usize;
+    let comp_size =
+        usize::try_from(entry.comp_size).map_err(|_| "cache: compressed size too large")?;
     let uncomp_size = entry.uncomp_size;
 
     log::info!(
@@ -610,7 +636,12 @@ fn stream_deflate<E>(
             let want = space.min(comp_left);
             match read_fn(file_pos, &mut rbuf[in_avail..in_avail + want]) {
                 Ok(n) if n > 0 => {
-                    file_pos += n as u32;
+                    if n > want {
+                        return Err("cache: read callback returned oversized count");
+                    }
+                    file_pos = file_pos
+                        .checked_add(n as u32)
+                        .ok_or("cache: deflate read offset overflows u32")?;
                     comp_left -= n;
                     in_avail += n;
                 }
@@ -636,15 +667,17 @@ fn stream_deflate<E>(
         let (status, consumed, produced) =
             decompress(&mut decomp, &rbuf[..in_avail], &mut window, out_pos, flags);
 
+        if consumed > in_avail {
+            return Err("cache: decompressor consumed too much input");
+        }
         // feed new output to HTML stripper; always contiguous within window
         if produced > 0 {
-            let end = old_out_pos + produced;
-            debug_assert!(
-                end <= WINDOW_SIZE,
-                "deflate produced past window boundary: {} > {}",
-                end,
-                WINDOW_SIZE
-            );
+            let end = old_out_pos
+                .checked_add(produced)
+                .ok_or("cache: deflate output position overflows")?;
+            if end > WINDOW_SIZE {
+                return Err("cache: deflate output exceeded window");
+            }
 
             feed_and_flush(
                 &mut stripper,
@@ -656,7 +689,9 @@ fn stream_deflate<E>(
             )?;
         }
 
-        out_pos += produced;
+        out_pos = out_pos
+            .checked_add(produced)
+            .ok_or("cache: deflate output position overflows")?;
 
         if consumed > 0 && consumed < in_avail {
             rbuf.copy_within(consumed..in_avail, 0);
@@ -688,7 +723,9 @@ fn stream_deflate<E>(
     strip_pos += trailing;
     if strip_pos > 0 {
         output_fn(&strip_buf[..strip_pos])?;
-        total_written += strip_pos as u32;
+        total_written = total_written
+            .checked_add(strip_pos as u32)
+            .ok_or("cache: output size overflow")?;
     }
 
     Ok(total_written)
@@ -713,11 +750,7 @@ fn stream_deflate<E>(
 /// // write `text` to the chapter cache file
 /// ```
 pub fn strip_html_buf(xhtml: &[u8]) -> Result<Vec<u8>, &'static str> {
-    // Worst case: output ≈ input size (pure text, no tags). Over-
-    // estimate slightly; the Vec will not reallocate beyond this.
     let mut out = Vec::new();
-    out.try_reserve_exact(xhtml.len())
-        .map_err(|_| "cache: OOM for strip buffer")?;
 
     let mut stripper = HtmlStripStream::new();
     let mut tmp = [0u8; STRIP_BUF_SIZE];
@@ -726,7 +759,7 @@ pub fn strip_html_buf(xhtml: &[u8]) -> Result<Vec<u8>, &'static str> {
     while ip < xhtml.len() {
         let (consumed, written) = stripper.feed(&xhtml[ip..], &mut tmp);
         if written > 0 {
-            out.extend_from_slice(&tmp[..written]);
+            try_append(&mut out, &tmp[..written])?;
         }
         if consumed == 0 && written == 0 {
             // no progress — skip one byte to break deadlock
@@ -739,10 +772,40 @@ pub fn strip_html_buf(xhtml: &[u8]) -> Result<Vec<u8>, &'static str> {
     // flush any trailing state (deferred newlines, etc.)
     let trailing = stripper.finish(&mut tmp);
     if trailing > 0 {
-        out.extend_from_slice(&tmp[..trailing]);
+        try_append(&mut out, &tmp[..trailing])?;
     }
 
     Ok(out)
+}
+
+fn try_append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
+    out.try_reserve(bytes.len())
+        .map_err(|_| "cache: OOM for strip buffer")?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn read_all_at<E>(
+    offset: u32,
+    buf: &mut [u8],
+    read_fn: &mut impl FnMut(u32, &mut [u8]) -> Result<usize, E>,
+    error: &'static str,
+) -> Result<(), &'static str> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let read_offset = offset
+            .checked_add(u32::try_from(total).map_err(|_| "cache: read offset overflow")?)
+            .ok_or("cache: read offset overflows u32")?;
+        let n = read_fn(read_offset, &mut buf[total..]).map_err(|_| error)?;
+        if n == 0 {
+            return Err("cache: unexpected EOF in local header");
+        }
+        if n > buf.len() - total {
+            return Err("cache: read callback returned oversized count");
+        }
+        total += n;
+    }
+    Ok(())
 }
 
 // feed input through stripper; flush to output_fn when FLUSH_THRESHOLD reached
@@ -761,7 +824,9 @@ fn feed_and_flush(
         if avail_out == 0 {
             // output buffer full; flush before continuing
             output_fn(&strip_buf[..*strip_pos])?;
-            *total_written += *strip_pos as u32;
+            *total_written = (*total_written)
+                .checked_add(*strip_pos as u32)
+                .ok_or("cache: output size overflow")?;
             *strip_pos = 0;
             continue;
         }
@@ -777,7 +842,9 @@ fn feed_and_flush(
             // no progress: flush pending data, or skip byte to break deadlock
             if *strip_pos > 0 {
                 output_fn(&strip_buf[..*strip_pos])?;
-                *total_written += *strip_pos as u32;
+                *total_written = (*total_written)
+                    .checked_add(*strip_pos as u32)
+                    .ok_or("cache: output size overflow")?;
                 *strip_pos = 0;
             } else {
                 ip += 1;
@@ -788,7 +855,9 @@ fn feed_and_flush(
         // flush when buffer is sufficiently full
         if *strip_pos >= FLUSH_THRESHOLD {
             output_fn(&strip_buf[..*strip_pos])?;
-            *total_written += *strip_pos as u32;
+            *total_written = (*total_written)
+                .checked_add(*strip_pos as u32)
+                .ok_or("cache: output size overflow")?;
             *strip_pos = 0;
         }
     }

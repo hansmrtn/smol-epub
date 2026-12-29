@@ -28,14 +28,13 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use crate::html_strip::HtmlStripStream;
-use crate::zip::{METHOD_DEFLATE, METHOD_STORED, ZipEntry, ZipIndex};
+use crate::zip::{METHOD_DEFLATE, METHOD_STORED, ZipEntry, ZipIndex, validate_local_header};
 
 // ── yield primitive ─────────────────────────────────────────────────
 
@@ -117,6 +116,8 @@ pub trait AsyncWriteChunk {
 /// Maximum uncompressed entry size (same as the sync version).
 const MAX_ENTRY_SIZE: u32 = 192 * 1024;
 const DEFLATE_READ_BUF: usize = 4096;
+const YIELD_BYTE_BUDGET: usize = 16 * 1024;
+const YIELD_ITERATION_BUDGET: u32 = 8;
 
 /// Async version of [`zip::extract_entry`](crate::zip::extract_entry).
 ///
@@ -133,8 +134,17 @@ pub async fn extract_entry_async<R: AsyncReadAt>(
     // read local file header
     let mut header = [0u8; 30];
     read_all_async(reader, local_offset, &mut header).await?;
+    validate_local_header(&header, entry)?;
     let skip = ZipIndex::local_header_data_skip(&header)?;
-    let data_offset = local_offset + skip;
+    let data_offset = local_offset
+        .checked_add(skip)
+        .ok_or("zip: local header data offset overflows u32")?;
+    data_offset
+        .checked_add(entry.comp_size)
+        .ok_or("zip: entry data range overflows u32")?;
+    if entry.method == METHOD_STORED && entry.comp_size != entry.uncomp_size {
+        return Err("zip: stored entry size mismatch");
+    }
 
     if entry.uncomp_size > MAX_ENTRY_SIZE {
         return Err("zip: entry too large");
@@ -152,7 +162,8 @@ async fn extract_stored_async<R: AsyncReadAt>(
     data_offset: u32,
     reader: &mut R,
 ) -> Result<Vec<u8>, &'static str> {
-    let size = entry.uncomp_size as usize;
+    let size =
+        usize::try_from(entry.uncomp_size).map_err(|_| "zip: uncompressed size too large")?;
     log::info!("zip-async: stored entry ({} bytes)", size);
 
     let mut out = Vec::new();
@@ -173,8 +184,10 @@ async fn extract_deflate_async<R: AsyncReadAt>(
     use miniz_oxide::inflate::core::decompress;
     use miniz_oxide::inflate::core::inflate_flags;
 
-    let comp_size = entry.comp_size as usize;
-    let uncomp_size = entry.uncomp_size as usize;
+    let comp_size =
+        usize::try_from(entry.comp_size).map_err(|_| "zip: compressed size too large")?;
+    let uncomp_size =
+        usize::try_from(entry.uncomp_size).map_err(|_| "zip: uncompressed size too large")?;
 
     log::info!(
         "zip-async: deflate stream {} -> {} bytes",
@@ -197,11 +210,15 @@ async fn extract_deflate_async<R: AsyncReadAt>(
     let mut decomp = unsafe { Box::from_raw(decomp_ptr as *mut DecompressorOxide) };
     let mut out_pos: usize = 0;
 
-    let mut rbuf = vec![0u8; DEFLATE_READ_BUF];
+    let mut rbuf = Vec::new();
+    rbuf.try_reserve_exact(DEFLATE_READ_BUF)
+        .map_err(|_| "zip: out of memory for read buffer")?;
+    rbuf.resize(DEFLATE_READ_BUF, 0);
     let mut in_avail: usize = 0;
     let mut file_pos = data_offset;
     let mut comp_left = comp_size;
     let mut iterations: u32 = 0;
+    let mut work_bytes: usize = 0;
 
     loop {
         // top up compressed read buffer (async I/O)
@@ -213,7 +230,12 @@ async fn extract_deflate_async<R: AsyncReadAt>(
                 .await
             {
                 Ok(n) if n > 0 => {
-                    file_pos += n as u32;
+                    if n > want {
+                        return Err("zip: read callback returned oversized count");
+                    }
+                    file_pos = file_pos
+                        .checked_add(n as u32)
+                        .ok_or("zip: deflate read offset overflows u32")?;
                     comp_left -= n;
                     in_avail += n;
                 }
@@ -236,19 +258,29 @@ async fn extract_deflate_async<R: AsyncReadAt>(
             };
 
         let (status, consumed, produced) =
-            decompress(&mut *decomp, &rbuf[..in_avail], &mut output, out_pos, flags);
+            decompress(&mut decomp, &rbuf[..in_avail], &mut output, out_pos, flags);
 
-        out_pos += produced;
+        if consumed > in_avail {
+            return Err("zip: decompressor consumed too much input");
+        }
+        if produced > output.len().saturating_sub(out_pos) {
+            return Err("zip: deflate output exceeds declared size");
+        }
+        out_pos = out_pos
+            .checked_add(produced)
+            .ok_or("zip: deflate output position overflows")?;
 
         if consumed > 0 && consumed < in_avail {
             rbuf.copy_within(consumed..in_avail, 0);
         }
         in_avail -= consumed;
 
-        // yield every 8 iterations to let other tasks run
-        iterations += 1;
-        if iterations % 8 == 0 {
+        iterations = iterations.saturating_add(1);
+        work_bytes = work_bytes.saturating_add(consumed.saturating_add(produced));
+        if work_bytes >= YIELD_BYTE_BUDGET || iterations >= YIELD_ITERATION_BUDGET {
             yield_now().await;
+            work_bytes = 0;
+            iterations = 0;
         }
 
         match status {
@@ -296,8 +328,17 @@ pub async fn stream_strip_entry_async<R: AsyncReadAt, W: AsyncWriteChunk>(
     // skip local file header
     let mut header = [0u8; 30];
     read_all_async(reader, local_offset, &mut header).await?;
+    validate_local_header(&header, entry)?;
     let skip = ZipIndex::local_header_data_skip(&header)?;
-    let data_offset = local_offset + skip;
+    let data_offset = local_offset
+        .checked_add(skip)
+        .ok_or("cache: local header data offset overflows u32")?;
+    data_offset
+        .checked_add(entry.comp_size)
+        .ok_or("cache: entry data range overflows u32")?;
+    if entry.method == METHOD_STORED && entry.comp_size != entry.uncomp_size {
+        return Err("cache: stored entry size mismatch");
+    }
 
     match entry.method {
         METHOD_STORED => stream_stored_async(entry, data_offset, reader, writer).await,
@@ -313,10 +354,19 @@ async fn stream_stored_async<R: AsyncReadAt, W: AsyncWriteChunk>(
     writer: &mut W,
 ) -> Result<u32, &'static str> {
     let mut stripper = HtmlStripStream::new();
-    let mut read_buf = [0u8; READ_BUF_SIZE];
-    let mut strip_buf = [0u8; STRIP_BUF_SIZE];
+    let mut read_buf = Vec::new();
+    read_buf
+        .try_reserve_exact(READ_BUF_SIZE)
+        .map_err(|_| "cache: OOM for read buffer")?;
+    read_buf.resize(READ_BUF_SIZE, 0);
+    let mut strip_buf = Vec::new();
+    strip_buf
+        .try_reserve_exact(STRIP_BUF_SIZE)
+        .map_err(|_| "cache: OOM for strip buffer")?;
+    strip_buf.resize(STRIP_BUF_SIZE, 0);
     let mut strip_pos: usize = 0;
     let mut total_written: u32 = 0;
+    let mut work_bytes: usize = 0;
 
     let size = entry.uncomp_size;
     let mut file_pos = data_offset;
@@ -325,7 +375,9 @@ async fn stream_stored_async<R: AsyncReadAt, W: AsyncWriteChunk>(
     log::info!("cache-async: streaming stored entry ({} bytes)", size);
 
     while remaining > 0 {
-        let want = (remaining as usize).min(READ_BUF_SIZE);
+        let want = usize::try_from(remaining)
+            .map_err(|_| "cache: stored entry size does not fit target")?
+            .min(READ_BUF_SIZE);
         let n = reader
             .read_at(file_pos, &mut read_buf[..want])
             .await
@@ -333,8 +385,14 @@ async fn stream_stored_async<R: AsyncReadAt, W: AsyncWriteChunk>(
         if n == 0 {
             return Err("cache: unexpected EOF in stored entry");
         }
-        file_pos += n as u32;
+        if n > want {
+            return Err("cache: read callback returned oversized count");
+        }
+        file_pos = file_pos
+            .checked_add(n as u32)
+            .ok_or("cache: stored read offset overflows u32")?;
         remaining -= n as u32;
+        work_bytes = work_bytes.saturating_add(n);
 
         feed_and_flush_async(
             &mut stripper,
@@ -345,6 +403,10 @@ async fn stream_stored_async<R: AsyncReadAt, W: AsyncWriteChunk>(
             writer,
         )
         .await?;
+        if work_bytes >= YIELD_BYTE_BUDGET {
+            yield_now().await;
+            work_bytes = 0;
+        }
     }
 
     // flush trailing stripper state
@@ -352,7 +414,9 @@ async fn stream_stored_async<R: AsyncReadAt, W: AsyncWriteChunk>(
     strip_pos += trailing;
     if strip_pos > 0 {
         writer.write_chunk(&strip_buf[..strip_pos]).await?;
-        total_written += strip_pos as u32;
+        total_written = total_written
+            .checked_add(strip_pos as u32)
+            .ok_or("cache: output size overflow")?;
     }
 
     Ok(total_written)
@@ -367,7 +431,8 @@ async fn stream_deflate_async<R: AsyncReadAt, W: AsyncWriteChunk>(
     use miniz_oxide::inflate::TINFLStatus;
     use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
-    let comp_size = entry.comp_size as usize;
+    let comp_size =
+        usize::try_from(entry.comp_size).map_err(|_| "cache: compressed size too large")?;
     let uncomp_size = entry.uncomp_size;
 
     log::info!(
@@ -398,7 +463,11 @@ async fn stream_deflate_async<R: AsyncReadAt, W: AsyncWriteChunk>(
     rbuf.resize(READ_BUF_SIZE, 0);
 
     let mut stripper = HtmlStripStream::new();
-    let mut strip_buf = [0u8; STRIP_BUF_SIZE];
+    let mut strip_buf = Vec::new();
+    strip_buf
+        .try_reserve_exact(STRIP_BUF_SIZE)
+        .map_err(|_| "cache: OOM for strip buffer")?;
+    strip_buf.resize(STRIP_BUF_SIZE, 0);
     let mut strip_pos: usize = 0;
     let mut total_written: u32 = 0;
 
@@ -407,6 +476,7 @@ async fn stream_deflate_async<R: AsyncReadAt, W: AsyncWriteChunk>(
     let mut comp_left = comp_size;
     let mut out_pos: usize = 0;
     let mut iterations: u32 = 0;
+    let mut work_bytes: usize = 0;
 
     loop {
         // top up read buffer (async I/O)
@@ -418,7 +488,12 @@ async fn stream_deflate_async<R: AsyncReadAt, W: AsyncWriteChunk>(
                 .await
             {
                 Ok(n) if n > 0 => {
-                    file_pos += n as u32;
+                    if n > want {
+                        return Err("cache: read callback returned oversized count");
+                    }
+                    file_pos = file_pos
+                        .checked_add(n as u32)
+                        .ok_or("cache: deflate read offset overflows u32")?;
                     comp_left -= n;
                     in_avail += n;
                 }
@@ -444,9 +519,17 @@ async fn stream_deflate_async<R: AsyncReadAt, W: AsyncWriteChunk>(
         let (status, consumed, produced) =
             decompress(&mut decomp, &rbuf[..in_avail], &mut window, out_pos, flags);
 
+        if consumed > in_avail {
+            return Err("cache: decompressor consumed too much input");
+        }
         // feed new output to HTML stripper
         if produced > 0 {
-            let end = old_out_pos + produced;
+            let end = old_out_pos
+                .checked_add(produced)
+                .ok_or("cache: deflate output position overflows")?;
+            if end > WINDOW_SIZE {
+                return Err("cache: deflate output exceeded window");
+            }
             feed_and_flush_async(
                 &mut stripper,
                 &window[old_out_pos..end],
@@ -458,17 +541,21 @@ async fn stream_deflate_async<R: AsyncReadAt, W: AsyncWriteChunk>(
             .await?;
         }
 
-        out_pos += produced;
+        out_pos = out_pos
+            .checked_add(produced)
+            .ok_or("cache: deflate output position overflows")?;
 
         if consumed > 0 && consumed < in_avail {
             rbuf.copy_within(consumed..in_avail, 0);
         }
         in_avail -= consumed;
 
-        // yield every 8 iterations
-        iterations += 1;
-        if iterations % 8 == 0 {
+        iterations = iterations.saturating_add(1);
+        work_bytes = work_bytes.saturating_add(consumed.saturating_add(produced));
+        if work_bytes >= YIELD_BYTE_BUDGET || iterations >= YIELD_ITERATION_BUDGET {
             yield_now().await;
+            work_bytes = 0;
+            iterations = 0;
         }
 
         match status {
@@ -496,7 +583,9 @@ async fn stream_deflate_async<R: AsyncReadAt, W: AsyncWriteChunk>(
     strip_pos += trailing;
     if strip_pos > 0 {
         writer.write_chunk(&strip_buf[..strip_pos]).await?;
-        total_written += strip_pos as u32;
+        total_written = total_written
+            .checked_add(strip_pos as u32)
+            .ok_or("cache: output size overflow")?;
     }
 
     Ok(total_written)
@@ -510,18 +599,20 @@ async fn stream_deflate_async<R: AsyncReadAt, W: AsyncWriteChunk>(
 /// during processing.  Returns the styled plain text.
 pub async fn strip_html_buf_async(xhtml: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::new();
-    out.try_reserve_exact(xhtml.len())
-        .map_err(|_| "cache: OOM for strip buffer")?;
 
     let mut stripper = HtmlStripStream::new();
-    let mut tmp = [0u8; STRIP_BUF_SIZE];
+    let mut tmp = Vec::new();
+    tmp.try_reserve_exact(STRIP_BUF_SIZE)
+        .map_err(|_| "cache: OOM for strip buffer")?;
+    tmp.resize(STRIP_BUF_SIZE, 0);
     let mut ip: usize = 0;
     let mut iterations: u32 = 0;
+    let mut work_bytes: usize = 0;
 
     while ip < xhtml.len() {
         let (consumed, written) = stripper.feed(&xhtml[ip..], &mut tmp);
         if written > 0 {
-            out.extend_from_slice(&tmp[..written]);
+            try_append(&mut out, &tmp[..written])?;
         }
         if consumed == 0 && written == 0 {
             ip += 1;
@@ -529,15 +620,18 @@ pub async fn strip_html_buf_async(xhtml: &[u8]) -> Result<Vec<u8>, &'static str>
             ip += consumed;
         }
 
-        iterations += 1;
-        if iterations % 64 == 0 {
+        iterations = iterations.saturating_add(1);
+        work_bytes = work_bytes.saturating_add(consumed);
+        if work_bytes >= YIELD_BYTE_BUDGET || iterations >= 64 {
             yield_now().await;
+            work_bytes = 0;
+            iterations = 0;
         }
     }
 
     let trailing = stripper.finish(&mut tmp);
     if trailing > 0 {
-        out.extend_from_slice(&tmp[..trailing]);
+        try_append(&mut out, &tmp[..trailing])?;
     }
 
     Ok(out)
@@ -551,34 +645,56 @@ async fn read_all_async<R: AsyncReadAt>(
     buf: &mut [u8],
 ) -> Result<(), &'static str> {
     let mut total = 0usize;
+    let mut work_bytes = 0usize;
     while total < buf.len() {
+        let read_offset = offset
+            .checked_add(u32::try_from(total).map_err(|_| "zip: read offset overflow")?)
+            .ok_or("zip: read offset overflows u32")?;
         let n = reader
-            .read_at(offset + total as u32, &mut buf[total..])
+            .read_at(read_offset, &mut buf[total..])
             .await
             .map_err(|_| "zip: read failed")?;
         if n == 0 {
             return Err("zip: unexpected EOF");
         }
+        if n > buf.len() - total {
+            return Err("zip: read callback returned oversized count");
+        }
         total += n;
+        work_bytes = work_bytes.saturating_add(n);
+        if work_bytes >= YIELD_BYTE_BUDGET && total < buf.len() {
+            yield_now().await;
+            work_bytes = 0;
+        }
     }
+    Ok(())
+}
+
+fn try_append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
+    out.try_reserve(bytes.len())
+        .map_err(|_| "cache: OOM for strip buffer")?;
+    out.extend_from_slice(bytes);
     Ok(())
 }
 
 async fn feed_and_flush_async<W: AsyncWriteChunk>(
     stripper: &mut HtmlStripStream,
     input: &[u8],
-    strip_buf: &mut [u8; STRIP_BUF_SIZE],
+    strip_buf: &mut [u8],
     strip_pos: &mut usize,
     total_written: &mut u32,
     writer: &mut W,
 ) -> Result<(), &'static str> {
     let mut ip: usize = 0;
+    let buf_len = strip_buf.len();
 
     while ip < input.len() {
-        let avail_out = STRIP_BUF_SIZE - *strip_pos;
+        let avail_out = buf_len - *strip_pos;
         if avail_out == 0 {
             writer.write_chunk(&strip_buf[..*strip_pos]).await?;
-            *total_written += *strip_pos as u32;
+            *total_written = (*total_written)
+                .checked_add(*strip_pos as u32)
+                .ok_or("cache: output size overflow")?;
             *strip_pos = 0;
             continue;
         }
@@ -593,7 +709,9 @@ async fn feed_and_flush_async<W: AsyncWriteChunk>(
         if consumed == 0 && written == 0 {
             if *strip_pos > 0 {
                 writer.write_chunk(&strip_buf[..*strip_pos]).await?;
-                *total_written += *strip_pos as u32;
+                *total_written = (*total_written)
+                    .checked_add(*strip_pos as u32)
+                    .ok_or("cache: output size overflow")?;
                 *strip_pos = 0;
             } else {
                 ip += 1;
@@ -603,7 +721,9 @@ async fn feed_and_flush_async<W: AsyncWriteChunk>(
 
         if *strip_pos >= FLUSH_THRESHOLD {
             writer.write_chunk(&strip_buf[..*strip_pos]).await?;
-            *total_written += *strip_pos as u32;
+            *total_written = (*total_written)
+                .checked_add(*strip_pos as u32)
+                .ok_or("cache: output size overflow")?;
             *strip_pos = 0;
         }
     }
