@@ -2,7 +2,8 @@
 
 Minimal `no_std` EPUB parser for memory-constrained embedded targets.
 Streaming decompression, HTML stripping, CSS resolution, and optional
-1-bit image decoders. Works anywhere `alloc` is available.
+1-bit and 2-bpp 4-gray image decoders. Works anywhere `alloc` is
+available.
 
 Designed for devices with as little as ~140 KB of heap.
 
@@ -20,11 +21,12 @@ and images. smol-epub handles the full pipeline:
   emits inline style markers for bold, italic, headings, block quotes,
   and image references
 - **cache** — chapter decompress-and-strip pipeline with cache metadata
-- **png** — PNG decoder → 1-bit Floyd–Steinberg dithered bitmap
-- **jpeg** — JPEG decoder → 1-bit Floyd–Steinberg dithered bitmap
+- **png** — PNG decoder → 1-bit or 2-bpp 4-gray Floyd–Steinberg dithered bitmap
+- **jpeg** — JPEG decoder → 1-bit or 2-bpp 4-gray Floyd–Steinberg dithered bitmap
+- **gif** — GIF87a/89a LZW decoder → 1-bit or 2-bpp 4-gray Bayer dithered bitmap
 
-The `images` feature (enabled by default) gates the `png` and `jpeg`
-modules.
+The `images` feature (enabled by default) gates the `png`, `jpeg`, and
+`gif` modules.
 
 ## I/O model
 
@@ -73,17 +75,20 @@ let n = smol_epub::cache::stream_strip_entry(
 
 ## Image decoders
 
-The `png` and `jpeg` modules decode images to 1-bit monochrome bitmaps
-using Floyd–Steinberg dithering — intended for e-ink displays. Each
-format provides three variants:
+The `png`, `jpeg`, and `gif` modules decode directly from 8-bit luma to
+1-bit monochrome or 2-bpp 4-level grayscale — intended for e-ink
+displays. PNG and JPEG use serpentine Floyd–Steinberg dithering; GIF
+uses Bayer dithering. Each format provides:
 
-- `decode_{png,jpeg}_fit` — from an in-memory `&[u8]`
-- `decode_{png,jpeg}_streaming` — from a stored (uncompressed) ZIP entry via read closure
-- `decode_{png,jpeg}_deflate_streaming` — from a DEFLATE-compressed ZIP entry via read closure
+- `decode_{png,jpeg,gif}_fit[_2bpp]` — from an in-memory `&[u8]`
+- `decode_{png,jpeg,gif}_sd[_2bpp]` — from a stored (uncompressed) ZIP entry via read closure
+- `decode_{png,jpeg,gif}_deflate_sd[_2bpp]` — from a DEFLATE-compressed ZIP entry via read closure
 
-All variants accept `max_w` / `max_h` and integer-downscale to fit.
-Output is a `DecodedImage`: packed 1-bit MSB-first, row-major, where
-a set bit means black (ink).
+`decode_image_fit` and `decode_image_fit_2bpp` auto-detect format from
+the header. All variants accept `max_w` / `max_h` and integer-downscale
+to fit. Output is a `DecodedImage`: row-major MSB-first, either 1-bit
+(`is_2bpp: false`, set bit = black) or packed 2-bpp (`is_2bpp: true`,
+4 pixels/byte, levels `0..=3` from white to black).
 
 ## Memory
 
