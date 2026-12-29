@@ -15,7 +15,7 @@ pub const TITLE_CAP: usize = 64;
 /// Maximum byte length of an EPUB author name.
 pub const AUTHOR_CAP: usize = 64;
 /// Maximum number of spine entries (reading-order items).
-pub const MAX_SPINE: usize = 256;
+pub const MAX_SPINE: usize = 512;
 /// Maximum byte length of the OPF file path inside the ZIP.
 pub const OPF_PATH_CAP: usize = 256;
 
@@ -59,14 +59,12 @@ impl EpubMeta {
     }
 
     fn set_title(&mut self, s: &[u8]) {
-        let n = truncate_utf8(s, TITLE_CAP);
-        self.title[..n].copy_from_slice(&s[..n]);
+        let n = decode_xml_entities_into(s, &mut self.title);
         self.title_len = n as u8;
     }
 
     fn set_author(&mut self, s: &[u8]) {
-        let n = truncate_utf8(s, AUTHOR_CAP);
-        self.author[..n].copy_from_slice(&s[..n]);
+        let n = decode_xml_entities_into(s, &mut self.author);
         self.author_len = n as u8;
     }
 }
@@ -110,7 +108,7 @@ impl EpubSpine {
 // ── table of contents ───────────────────────────────────────────────
 
 /// Maximum number of entries in the table of contents.
-pub const MAX_TOC: usize = 256;
+pub const MAX_TOC: usize = 512;
 /// Maximum byte length of a single TOC entry title.
 pub const TOC_TITLE_CAP: usize = 48;
 
@@ -199,9 +197,8 @@ impl EpubToc {
             return;
         }
         let i = self.count as usize;
-        let n = title.len().min(TOC_TITLE_CAP);
         self.entries[i] = TocEntry::EMPTY;
-        self.entries[i].title[..n].copy_from_slice(&title[..n]);
+        let n = decode_xml_entities_into(title, &mut self.entries[i].title);
         self.entries[i].title_len = n as u8;
         self.entries[i].spine_idx = spine_idx;
         self.count += 1;
@@ -289,39 +286,31 @@ pub fn parse_opf(
         meta.set_author(author);
     }
 
-    // phase 1: collect idref byte offsets; get_attr returns subslices so
-    // pointer subtraction gives the offset; (start,len) = 4B each = 1KB total
-
+    // phase 1: collect idref byte offsets (u32 start so OPFs > 64 KB work cleanly)
     #[derive(Clone, Copy)]
     struct IdrefLoc {
-        start: u16,
+        start: u32,
         len: u16,
     }
 
     let mut idref_locs = [IdrefLoc { start: 0, len: 0 }; MAX_SPINE];
     let mut idref_count: usize = 0;
-    let mut spine_overflow = false;
 
     xml::for_each_tag(opf, b"itemref", |tag_bytes| {
         if idref_count >= MAX_SPINE {
-            spine_overflow = true;
             return;
         }
         if let Some(idref) = xml::get_attr(tag_bytes, b"idref") {
             let offset = idref.as_ptr() as usize - opf.as_ptr() as usize;
-            if offset <= u16::MAX as usize && idref.len() <= u16::MAX as usize {
+            if offset <= u32::MAX as usize && idref.len() <= u16::MAX as usize {
                 idref_locs[idref_count] = IdrefLoc {
-                    start: offset as u16,
+                    start: offset as u32,
                     len: idref.len() as u16,
                 };
                 idref_count += 1;
             }
         }
     });
-
-    if spine_overflow {
-        return Err("epub: spine exceeds supported limit");
-    }
 
     // phase 2: for each idref, scan manifest for matching <item> and resolve href
     let mut path_buf = [0u8; 512];
@@ -349,21 +338,34 @@ pub fn parse_opf(
             let full_len = resolve_path(opf_dir, href_str, &mut path_buf);
             let full_path = core::str::from_utf8(&path_buf[..full_len]).unwrap_or("");
 
-            if let Some(idx) = zip.find(full_path).or_else(|| zip.find_icase(full_path)) {
-                if (spine.count as usize) < MAX_SPINE {
-                    spine.items[spine.count as usize] = idx as u16;
-                    spine.count += 1;
-                } else {
-                    spine_overflow = true;
-                }
+            if let Some(idx) = find_zip_entry_flexible(zip, full_path, href_str)
+                && (spine.count as usize) < MAX_SPINE
+            {
+                spine.items[spine.count as usize] = idx as u16;
+                spine.count += 1;
             }
             found = true;
         });
     }
 
-    if spine_overflow {
-        return Err("epub: spine exceeds supported limit");
+    // Recovery fallback: if OPF spine resolution yielded nothing (e.g. broken
+    // idrefs or non-standard OPF), collect HTML/XHTML documents from the ZIP.
+    if spine.count == 0 {
+        for i in 0..zip.count() {
+            if (spine.count as usize) >= MAX_SPINE {
+                break;
+            }
+            let n = zip.entry_name(i).as_bytes();
+            let is_doc = (n.len() >= 6 && n[n.len() - 6..].eq_ignore_ascii_case(b".xhtml"))
+                || (n.len() >= 5 && n[n.len() - 5..].eq_ignore_ascii_case(b".html"))
+                || (n.len() >= 4 && n[n.len() - 4..].eq_ignore_ascii_case(b".htm"));
+            if is_doc {
+                spine.items[spine.count as usize] = i as u16;
+                spine.count += 1;
+            }
+        }
     }
+
     if spine.count == 0 {
         return Err("epub: spine is empty after resolution");
     }
@@ -947,80 +949,154 @@ fn toc_trim_ws(data: &[u8]) -> &[u8] {
 
 // ── path helpers ────────────────────────────────────────────────────
 
-/// Resolve a relative `href` against `base_dir`, writing the result
+/// Resolve a relative `href` against `base_dir`, writing the normalized path
 /// into `out`. Returns the number of bytes written.
 ///
-/// Handles `../` segments, leading `./`, and absolute paths.
+/// Strips `#fragment` and `?query`, normalizes `\` to `/`, handles trailing `/`
+/// on `base_dir`, leading `/`, and arbitrary `.` / `..` segments.
 pub fn resolve_path(base_dir: &str, href: &str, out: &mut [u8; 512]) -> usize {
+    fn push_path<'a>(s: &'a str, segs: &mut [&'a [u8]; 32], seg_count: &mut usize) {
+        for part in s.as_bytes().split(|&b| b == b'/' || b == b'\\') {
+            if part.is_empty() || part == b"." {
+                continue;
+            }
+            if part == b".." {
+                *seg_count = seg_count.saturating_sub(1);
+            } else if *seg_count < segs.len() {
+                segs[*seg_count] = part;
+                *seg_count += 1;
+            }
+        }
+    }
+
     let href = href.split('#').next().unwrap_or(href);
+    let href = href.split('?').next().unwrap_or(href);
 
-    if href.starts_with('/') || base_dir.is_empty() {
-        let href = href.trim_start_matches('/');
-        let n = href.len().min(out.len());
-        out[..n].copy_from_slice(&href.as_bytes()[..n]);
-        return n;
+    let mut segs: [&[u8]; 32] = [&[]; 32];
+    let mut seg_count = 0usize;
+
+    if !href.starts_with('/') && !href.starts_with('\\') && !base_dir.is_empty() {
+        push_path(base_dir, &mut segs, &mut seg_count);
     }
+    push_path(href, &mut segs, &mut seg_count);
 
-    let base = base_dir.as_bytes();
-    let rel = href.as_bytes();
-
-    let mut rel_pos = 0;
-    let mut base_end = base.len();
-
-    while rel_pos + 3 <= rel.len() && &rel[rel_pos..rel_pos + 3] == b"../" {
-        rel_pos += 3;
-        if let Some(slash) = base[..base_end].iter().rposition(|&b| b == b'/') {
-            base_end = slash;
-        } else {
-            base_end = 0;
-        }
-    }
-
-    if rel_pos + 2 <= rel.len()
-        && &rel[rel_pos..rel_pos + 2] == b".."
-        && (rel_pos + 2 == rel.len() || rel[rel_pos + 2] == b'/')
-    {
-        rel_pos += 2;
-        if rel_pos < rel.len() && rel[rel_pos] == b'/' {
-            rel_pos += 1;
-        }
-        if let Some(slash) = base[..base_end].iter().rposition(|&b| b == b'/') {
-            base_end = slash;
-        } else {
-            base_end = 0;
-        }
-    }
-
-    if rel_pos + 2 <= rel.len() && &rel[rel_pos..rel_pos + 2] == b"./" {
-        rel_pos += 2;
-    }
-
-    let remaining = &rel[rel_pos..];
-
-    if base_end == 0 {
-        let n = remaining.len().min(out.len());
-        out[..n].copy_from_slice(&remaining[..n]);
-        n
-    } else {
-        let total = base_end + 1 + remaining.len();
-        let n = total.min(out.len());
-
-        let mut w = 0;
-        let copy_base = base_end.min(n);
-        out[..copy_base].copy_from_slice(&base[..copy_base]);
-        w += copy_base;
-
-        if w < n {
+    let mut w = 0usize;
+    for (idx, seg) in segs[..seg_count].iter().enumerate() {
+        if idx > 0 {
+            if w >= out.len() {
+                break;
+            }
             out[w] = b'/';
             w += 1;
         }
-
-        let copy_rem = remaining.len().min(n.saturating_sub(w));
-        out[w..w + copy_rem].copy_from_slice(&remaining[..copy_rem]);
-        w += copy_rem;
-
-        w
+        let copy = seg.len().min(out.len().saturating_sub(w));
+        out[w..w + copy].copy_from_slice(&seg[..copy]);
+        w += copy;
     }
+    w
+}
+
+fn find_zip_entry_flexible(zip: &ZipIndex, full_path: &str, raw_href: &str) -> Option<usize> {
+    if let Some(i) = zip.find(full_path).or_else(|| zip.find_icase(full_path)) {
+        return Some(i);
+    }
+    // Fallback: match against href stripped of fragment/query/leading slashes
+    let clean = raw_href
+        .split('#')
+        .next()
+        .unwrap_or(raw_href)
+        .split('?')
+        .next()
+        .unwrap_or(raw_href)
+        .trim_start_matches(['/', '\\', '.']);
+    if !clean.is_empty() {
+        if let Some(i) = zip.find(clean).or_else(|| zip.find_icase(clean)) {
+            return Some(i);
+        }
+        // Basename match only if unique in archive
+        let fname = clean.rsplit(['/', '\\']).next().unwrap_or(clean).as_bytes();
+        if !fname.is_empty() {
+            let mut match_idx = None;
+            for i in 0..zip.count() {
+                let en = zip.entry_name(i).as_bytes();
+                let ef = en.rsplit(|&b| b == b'/' || b == b'\\').next().unwrap_or(en);
+                if ef.eq_ignore_ascii_case(fname) {
+                    if match_idx.is_some() {
+                        return None;
+                    }
+                    match_idx = Some(i);
+                }
+            }
+            return match_idx;
+        }
+    }
+    None
+}
+
+/// Decode common XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
+/// `&#NNN;`, `&#xHHH;`) into `out` while preserving valid UTF-8 boundaries.
+fn decode_xml_entities_into(src: &[u8], out: &mut [u8]) -> usize {
+    let mut i = 0usize;
+    let mut w = 0usize;
+    while i < src.len() && w < out.len() {
+        if src[i] == b'&'
+            && let Some(semi_rel) = src[i + 1..].iter().take(12).position(|&b| b == b';')
+        {
+            let entity = &src[i + 1..i + 1 + semi_rel];
+            let decoded: Option<char> = match entity {
+                b"amp" => Some('&'),
+                b"lt" => Some('<'),
+                b"gt" => Some('>'),
+                b"quot" => Some('"'),
+                b"apos" => Some('\''),
+                b"nbsp" => Some(' '),
+                e if e.starts_with(b"#x") || e.starts_with(b"#X") => {
+                    core::str::from_utf8(&e[2..])
+                        .ok()
+                        .and_then(|s| u32::from_str_radix(s, 16).ok())
+                        .and_then(char::from_u32)
+                }
+                e if e.starts_with(b"#") => core::str::from_utf8(&e[1..])
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                let mut utf8 = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut utf8).as_bytes();
+                if w + bytes.len() <= out.len() {
+                    out[w..w + bytes.len()].copy_from_slice(bytes);
+                    w += bytes.len();
+                    i += semi_rel + 2;
+                    continue;
+                }
+                break;
+            }
+        }
+        // Copy one complete UTF-8 codepoint without splitting multi-byte sequences.
+        let b = src[i];
+        let clen = if b < 0x80 {
+            1
+        } else if b & 0xE0 == 0xC0 {
+            2
+        } else if b & 0xF0 == 0xE0 {
+            3
+        } else if b & 0xF8 == 0xF0 {
+            4
+        } else {
+            1
+        };
+        let end = (i + clen).min(src.len());
+        let slice = &src[i..end];
+        if w + slice.len() > out.len() {
+            break;
+        }
+        out[w..w + slice.len()].copy_from_slice(slice);
+        w += slice.len();
+        i = end;
+    }
+    w
 }
 
 fn percent_decode(input: &[u8]) -> Vec<u8> {
@@ -1074,6 +1150,42 @@ mod cover_tests {
     }
 
     #[test]
+    fn resolve_path_handles_trailing_slash_backslashes_and_query() {
+        let mut out = [0u8; 512];
+        let n = resolve_path("OEBPS/", "./Text\\../Images/cover.jpg?v=1#top", &mut out);
+        assert_eq!(&out[..n], b"OEBPS/Images/cover.jpg");
+    }
+
+    #[test]
+    fn parse_opf_handles_large_opf_entities_and_spine_fallback() {
+        let zip = index(&["OEBPS/ch1.xhtml", "OEBPS/ch2.xhtml"]);
+        // Build an OPF > 65535 bytes so <spine> sits past u16::MAX!
+        let mut opf = Vec::from(
+            b"<package><metadata><dc:title>Butcher&#39;s &amp; Crossing</dc:title><dc:creator>John &quot;J&quot; Williams</dc:creator></metadata><manifest>" as &[u8],
+        );
+        for _ in 0..1400 {
+            opf.extend_from_slice(b"<!-- padding padding padding padding padding padding -->");
+        }
+        assert!(opf.len() > 65536);
+        opf.extend_from_slice(
+            b"<item id=\"c1\" href=\"ch1.xhtml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>",
+        );
+
+        let mut meta = EpubMeta::new();
+        let mut spine = EpubSpine::new();
+        parse_opf(&opf, "OEBPS/", &zip, &mut meta, &mut spine).unwrap();
+        assert_eq!(meta.title_str(), "Butcher's & Crossing");
+        assert_eq!(meta.author_str(), "John \"J\" Williams");
+        assert_eq!(spine.len(), 1);
+        assert_eq!(zip.entry_name(spine.items[0] as usize), "OEBPS/ch1.xhtml");
+
+        // Broken spine idref falls back to ZIP HTML documents in order.
+        let broken = b"<package><manifest></manifest><spine><itemref idref=\"missing\"/></spine></package>";
+        parse_opf(broken, "OEBPS", &zip, &mut meta, &mut spine).unwrap();
+        assert_eq!(spine.len(), 2);
+    }
+
+    #[test]
     fn toc_new_boxed_initialises_unresolved_entries_directly_on_heap() {
         let toc = EpubToc::new_boxed().unwrap();
         assert_eq!(toc.len(), 0);
@@ -1115,22 +1227,6 @@ mod cover_tests {
             None
         );
     }
-}
-
-/// Truncate a byte slice to at most `max` bytes without splitting a
-/// multi-byte UTF-8 character.  Assumes `s` is valid UTF-8.
-fn truncate_utf8(s: &[u8], max: usize) -> usize {
-    if max >= s.len() {
-        return s.len();
-    }
-    let mut n = max;
-    // If the byte at position n is a continuation byte (10xxxxxx),
-    // we are in the middle of a multi-byte character — back off to
-    // the lead byte and exclude the entire split character.
-    while n > 0 && (s[n] & 0xC0) == 0x80 {
-        n -= 1;
-    }
-    n
 }
 
 /// Check if a filename looks like an EPUB (`.epub` or `.epu` for FAT 8.3 truncation).

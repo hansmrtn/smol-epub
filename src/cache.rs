@@ -21,7 +21,7 @@ const CACHE_VERSION: u8 = 2;
 const META_HEADER: usize = 16;
 
 /// Maximum number of chapters that can be tracked in a single cache.
-pub const MAX_CACHE_CHAPTERS: usize = 256;
+pub const MAX_CACHE_CHAPTERS: usize = 512;
 /// Maximum byte size of a `META.BIN` file (header + one `u32` per chapter).
 pub const META_MAX_SIZE: usize = META_HEADER + 4 * MAX_CACHE_CHAPTERS;
 

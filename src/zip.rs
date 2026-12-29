@@ -1,20 +1,18 @@
 //! ZIP central-directory parser and streaming entry extraction.
 //!
-//! [`ZipIndex`] holds up to 256 entries inline (~5 KB); entry names are
-//! heap-allocated during parse. DEFLATE decompression streams in 4 KB
-//! chunks; `try_reserve` is used throughout for graceful OOM handling.
+//! [`ZipIndex`] dynamically stores up to [`MAX_ENTRIES`] entries on the heap
+//! with `try_reserve` for graceful OOM handling. DEFLATE decompression streams
+//! in 4 KB chunks.
 
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-const MAX_ENTRY_SIZE: u32 = 192 * 1024; // max uncompressed entry size (OOM guard)
+const MAX_ENTRY_SIZE: u32 = 1024 * 1024; // max uncompressed single-shot extract size (OOM guard)
 
 const EOCD_SIG: u32 = 0x0605_4b50;
 const CD_SIG: u32 = 0x0201_4b50;
 const LOCAL_SIG: u32 = 0x0403_4b50;
-const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
-const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
 
 /// ZIP compression method: stored (no compression).
 pub const METHOD_STORED: u16 = 0;
@@ -26,21 +24,16 @@ const GPF_ENCRYPTED: u16 = 1 << 0; // traditional encryption
 const GPF_DATA_DESCRIPTOR: u16 = 1 << 3; // sizes written after compressed data
 const GPF_STRONG_ENCRYPT: u16 = 1 << 6; // AES / strong-encryption extension
 const GPF_MASKED_LOCAL: u16 = 1 << 13; // central-directory-only metadata
-const GPF_UTF8: u16 = 1 << 11; // UTF-8 names (accepted)
 
-/// Flags that make a CD entry unreadable with the current model; rejected at
-/// parse time so they never reach `extract_entry`. Data descriptors are
-/// supported because the central directory still supplies authoritative sizes.
+/// Only reject flags that actually prevent reading the entry (encryption or
+/// masked headers). Harmless advisory bits such as bit 1/2 compression hints,
+/// bit 3 data descriptors, bit 4 enhanced-deflate (0x0010, common in real-world
+/// EPUBs), and bit 11 UTF-8 are accepted.
 const GPF_REJECTED: u16 = GPF_ENCRYPTED | GPF_STRONG_ENCRYPT | GPF_MASKED_LOCAL;
-
-/// Flags rejected in a local file header.  GPF_DATA_DESCRIPTOR is *not*
-/// included: many writers zero out local sizes and use a trailing
-/// data-descriptor record even though the CD has correct values.  We
-/// simply skip local-vs-CD size validation in that case.
 const LOCAL_GPF_REJECTED: u16 = GPF_ENCRYPTED | GPF_STRONG_ENCRYPT | GPF_MASKED_LOCAL;
 
 /// Sentinel value in a 32-bit size/offset field that signals a ZIP64
-/// extended-information block.  We do not support ZIP64.
+/// extended-information block (extra field 0x0001).
 const ZIP64_SENTINEL: u32 = 0xFFFF_FFFF;
 
 #[inline]
@@ -53,11 +46,25 @@ fn le_u32(d: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
 }
 
+#[inline]
+fn le_u64(d: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes([
+        d[o],
+        d[o + 1],
+        d[o + 2],
+        d[o + 3],
+        d[o + 4],
+        d[o + 5],
+        d[o + 6],
+        d[o + 7],
+    ])
+}
+
 /// A single entry in the ZIP central directory.
 #[derive(Clone, Copy)]
 pub struct ZipEntry {
     /// Byte offset into the name pool where this entry's name starts.
-    pub name_start: u16,
+    pub name_start: u32,
     /// Length of the entry name in bytes.
     pub name_len: u16,
     /// Byte offset of the local file header in the ZIP file.
@@ -70,27 +77,16 @@ pub struct ZipEntry {
     pub method: u16,
 }
 
-impl ZipEntry {
-    const EMPTY: Self = Self {
-        name_start: 0,
-        name_len: 0,
-        local_offset: 0,
-        comp_size: 0,
-        uncomp_size: 0,
-        method: 0,
-    };
-}
-
 /// Maximum number of entries the [`ZipIndex`] can hold.
-pub const MAX_ENTRIES: usize = 256;
+pub const MAX_ENTRIES: usize = 4096;
 
 /// In-memory index of a ZIP archive's central directory.
 ///
-/// Holds up to [`MAX_ENTRIES`] entries inline (~4.5 KB); entry names are
-/// stored in a single heap-allocated byte pool.
+/// Entries and entry names are stored in compact heap-allocated `Vec`s so
+/// small books use minimal RAM while large omnibus EPUBs (thousands of files)
+/// parse cleanly.
 pub struct ZipIndex {
-    entries: [ZipEntry; MAX_ENTRIES],
-    count: u16,
+    entries: Vec<ZipEntry>,
     names: Vec<u8>,
 }
 
@@ -104,15 +100,14 @@ impl ZipIndex {
     /// Create a new, empty index.
     pub const fn new() -> Self {
         Self {
-            entries: [ZipEntry::EMPTY; MAX_ENTRIES],
-            count: 0,
+            entries: Vec::new(),
             names: Vec::new(),
         }
     }
 
-    /// Remove all entries and free the name pool.
+    /// Remove all entries and free heap buffers.
     pub fn clear(&mut self) {
-        self.count = 0;
+        self.entries = Vec::new();
         self.names = Vec::new();
     }
 
@@ -127,15 +122,6 @@ impl ZipIndex {
         }
         if tail.len() as u64 > file_size as u64 {
             return Err("zip: tail exceeds file size");
-        }
-        if tail
-            .windows(4)
-            .any(|sig| u32::from_le_bytes([sig[0], sig[1], sig[2], sig[3]]) == ZIP64_EOCD_SIG)
-            || tail.windows(4).any(|sig| {
-                u32::from_le_bytes([sig[0], sig[1], sig[2], sig[3]]) == ZIP64_LOCATOR_SIG
-            })
-        {
-            return Err("zip: ZIP64 archives not supported");
         }
 
         let mut i = tail.len() - 22;
@@ -200,14 +186,14 @@ impl ZipIndex {
     /// Parse a central-directory blob into this index, replacing any
     /// previously stored entries.
     pub fn parse_central_directory(&mut self, cd: &[u8]) -> Result<(), &'static str> {
-        self.count = 0;
+        self.entries.clear();
         self.names.clear();
         self.names
             .try_reserve(cd.len().min(8192))
             .map_err(|_| "zip: out of memory for entry names")?;
 
         let mut pos = 0;
-        let mut n_in_cd: usize = 0;
+        let mut last_skip_err: Option<&'static str> = None;
 
         while pos < cd.len() {
             if cd.len() - pos < 46 {
@@ -218,31 +204,13 @@ impl ZipIndex {
             }
 
             let flags = le_u16(cd, pos + 8);
-            if flags & GPF_REJECTED != 0
-                || flags & !(GPF_UTF8 | GPF_DATA_DESCRIPTOR | (1 << 1) | (1 << 2)) != 0
-            {
-                return Err("zip: unsupported entry (encrypted or masked)");
-            }
-
             let method = le_u16(cd, pos + 10);
-            if method != METHOD_STORED && method != METHOD_DEFLATE {
-                return Err("zip: unsupported compression method");
-            }
-
-            let comp_size = le_u32(cd, pos + 20);
-            let uncomp_size = le_u32(cd, pos + 24);
+            let mut comp_size = le_u32(cd, pos + 20);
+            let mut uncomp_size = le_u32(cd, pos + 24);
             let name_len = le_u16(cd, pos + 28) as usize;
             let extra_len = le_u16(cd, pos + 30) as usize;
             let comment_len = le_u16(cd, pos + 32) as usize;
-            let local_offset = le_u32(cd, pos + 42);
-
-            // ZIP64 fields are not supported.
-            if comp_size == ZIP64_SENTINEL
-                || uncomp_size == ZIP64_SENTINEL
-                || local_offset == ZIP64_SENTINEL
-            {
-                return Err("zip: ZIP64 entries not supported");
-            }
+            let mut local_offset = le_u32(cd, pos + 42);
 
             let name_start_in_cd = pos.checked_add(46).ok_or("zip: CD offset overflow")?;
             let entry_end = name_start_in_cd
@@ -254,49 +222,72 @@ impl ZipIndex {
             if entry_end > cd.len() {
                 return Err("zip: CD entry extends past buffer");
             }
-            let extra_start = name_start_in_cd
-                .checked_add(name_len)
-                .ok_or("zip: CD extra-field offset overflows")?;
-            let extra_end = extra_start
-                .checked_add(extra_len)
-                .ok_or("zip: CD extra-field size overflows")?;
-            validate_extra_fields(&cd[extra_start..extra_end])?;
 
-            n_in_cd = n_in_cd
-                .checked_add(1)
-                .ok_or("zip: central-directory entry count overflow")?;
-            if n_in_cd > MAX_ENTRIES {
-                return Err("zip: too many entries for ZipIndex");
+            let extra_start = name_start_in_cd + name_len;
+            let extra = &cd[extra_start..extra_start + extra_len];
+            let entry_name = &cd[name_start_in_cd..name_start_in_cd + name_len];
+            pos = entry_end;
+
+            // Skip directory entries (nothing to extract).
+            if entry_name.ends_with(b"/") {
+                continue;
+            }
+
+            // Skip individual encrypted/masked or unsupported-method entries
+            // instead of aborting the whole archive (only fail if 0 readable
+            // entries remain).
+            if flags & GPF_REJECTED != 0 {
+                last_skip_err = Some("zip: unsupported entry (encrypted or masked)");
+                continue;
+            }
+            if method != METHOD_STORED && method != METHOD_DEFLATE {
+                last_skip_err = Some("zip: unsupported compression method");
+                continue;
+            }
+
+            // Resolve ZIP64 sentinel fields when they fit in u32 (<4 GB EPUBs).
+            if (comp_size == ZIP64_SENTINEL
+                || uncomp_size == ZIP64_SENTINEL
+                || local_offset == ZIP64_SENTINEL)
+                && resolve_zip64_extra(extra, &mut uncomp_size, &mut comp_size, &mut local_offset)
+                    .is_err()
+            {
+                last_skip_err = Some("zip: ZIP64 entries not supported");
+                continue;
+            }
+
+            if self.entries.len() >= MAX_ENTRIES {
+                log::warn!("zip: archive exceeds {} entries; truncating", MAX_ENTRIES);
+                break;
             }
 
             let ns = self.names.len();
             let name_end = ns
                 .checked_add(name_len)
                 .ok_or("zip: entry name pool overflow")?;
-            if name_end > u16::MAX as usize {
+            if name_end > u32::MAX as usize || name_len > u16::MAX as usize {
                 return Err("zip: entry name pool overflow");
             }
             self.names
                 .try_reserve(name_len)
                 .map_err(|_| "zip: out of memory for entry names")?;
-            self.names
-                .extend_from_slice(&cd[name_start_in_cd..name_start_in_cd + name_len]);
+            self.entries
+                .try_reserve(1)
+                .map_err(|_| "zip: out of memory for entries")?;
+            self.names.extend_from_slice(entry_name);
 
-            self.entries[self.count as usize] = ZipEntry {
-                name_start: ns as u16,
+            self.entries.push(ZipEntry {
+                name_start: ns as u32,
                 name_len: name_len as u16,
                 local_offset,
                 comp_size,
                 uncomp_size,
                 method,
-            };
-            self.count += 1;
-
-            pos = entry_end;
+            });
         }
 
-        if self.count == 0 {
-            return Err("zip: no entries in CD");
+        if self.entries.is_empty() {
+            return Err(last_skip_err.unwrap_or("zip: no entries in CD"));
         }
 
         Ok(())
@@ -305,13 +296,12 @@ impl ZipIndex {
     /// Number of entries in the index.
     #[inline]
     pub fn count(&self) -> usize {
-        self.count as usize
+        self.entries.len()
     }
 
     /// Return a reference to the entry at `idx`. Panics if out of range.
     #[inline]
     pub fn entry(&self, idx: usize) -> &ZipEntry {
-        assert!(idx < self.count as usize);
         &self.entries[idx]
     }
 
@@ -326,27 +316,23 @@ impl ZipIndex {
     /// Find an entry by exact (case-sensitive) name. Returns its index.
     pub fn find(&self, name: &str) -> Option<usize> {
         let name_bytes = name.as_bytes();
-        for i in 0..self.count as usize {
-            let e = &self.entries[i];
+        for (i, e) in self.entries.iter().enumerate() {
             let start = e.name_start as usize;
             let end = start + e.name_len as usize;
             if &self.names[start..end] == name_bytes {
                 return Some(i);
             }
         }
-
         None
     }
 
     /// Find an entry by case-insensitive ASCII name. Returns its index.
     pub fn find_icase(&self, name: &str) -> Option<usize> {
         let target = name.as_bytes();
-        for i in 0..self.count as usize {
-            let e = &self.entries[i];
+        for (i, e) in self.entries.iter().enumerate() {
             let start = e.name_start as usize;
             let end = start + e.name_len as usize;
-            let entry_name = &self.names[start..end];
-            if entry_name.eq_ignore_ascii_case(target) {
+            if self.names[start..end].eq_ignore_ascii_case(target) {
                 return Some(i);
             }
         }
@@ -371,29 +357,53 @@ impl ZipIndex {
     }
 }
 
-fn validate_extra_fields(extra: &[u8]) -> Result<(), &'static str> {
+fn resolve_zip64_extra(
+    extra: &[u8],
+    uncomp_size: &mut u32,
+    comp_size: &mut u32,
+    local_offset: &mut u32,
+) -> Result<(), &'static str> {
     let mut pos = 0usize;
-    while pos < extra.len() {
-        if extra.len() - pos < 4 {
-            return Err("zip: truncated extra field");
-        }
+    while pos + 4 <= extra.len() {
         let kind = le_u16(extra, pos);
         let len = le_u16(extra, pos + 2) as usize;
-        let data_start = pos
-            .checked_add(4)
-            .ok_or("zip: extra-field offset overflows")?;
-        let data_end = data_start
-            .checked_add(len)
-            .ok_or("zip: extra-field size overflows")?;
+        let data_start = pos + 4;
+        let Some(data_end) = data_start.checked_add(len) else {
+            break;
+        };
         if data_end > extra.len() {
-            return Err("zip: extra field extends past entry");
+            break;
         }
         if kind == 0x0001 {
-            return Err("zip: ZIP64 extra fields not supported");
+            let mut f = data_start;
+            if *uncomp_size == ZIP64_SENTINEL {
+                if f + 8 > data_end {
+                    return Err("zip: truncated ZIP64 extra");
+                }
+                let v = le_u64(extra, f);
+                *uncomp_size = u32::try_from(v).map_err(|_| "zip: ZIP64 entry > 4GB")?;
+                f += 8;
+            }
+            if *comp_size == ZIP64_SENTINEL {
+                if f + 8 > data_end {
+                    return Err("zip: truncated ZIP64 extra");
+                }
+                let v = le_u64(extra, f);
+                *comp_size = u32::try_from(v).map_err(|_| "zip: ZIP64 entry > 4GB")?;
+                f += 8;
+            }
+            if *local_offset == ZIP64_SENTINEL {
+                if f + 8 > data_end {
+                    return Err("zip: truncated ZIP64 extra");
+                }
+                let v = le_u64(extra, f);
+                *local_offset = u32::try_from(v).map_err(|_| "zip: ZIP64 offset > 4GB")?;
+            }
+            return Ok(());
         }
         pos = data_end;
     }
-    Ok(())
+    Err("zip: missing ZIP64 extra field")
 }
 
 // ── entry extraction ────────────────────────────────────────────────
@@ -411,9 +421,7 @@ pub fn validate_local_header(header: &[u8], entry: &ZipEntry) -> Result<(), &'st
         return Err("zip: bad local header signature");
     }
     let local_flags = le_u16(header, 6);
-    if local_flags & LOCAL_GPF_REJECTED != 0
-        || local_flags & !(GPF_UTF8 | GPF_DATA_DESCRIPTOR | (1 << 1) | (1 << 2)) != 0
-    {
+    if local_flags & LOCAL_GPF_REJECTED != 0 {
         return Err("zip: local header has unsupported flags");
     }
 
@@ -427,19 +435,21 @@ pub fn validate_local_header(header: &[u8], entry: &ZipEntry) -> Result<(), &'st
         return Err("zip: local/CD name length mismatch");
     }
 
-    // When the data-descriptor flag is set, the local sizes are zeroed and
-    // written in a trailing record; skip size validation in that case.
+    // When the data-descriptor flag is set (or a writer left local sizes zeroed
+    // or ZIP64-sentineled), trust the authoritative Central Directory sizes.
     if local_flags & GPF_DATA_DESCRIPTOR == 0 {
         let local_comp = le_u32(header, 18);
         let local_uncomp = le_u32(header, 22);
-        if local_comp == ZIP64_SENTINEL || local_uncomp == ZIP64_SENTINEL {
-            return Err("zip: ZIP64 local header not supported");
-        }
-        if local_comp != entry.comp_size {
-            return Err("zip: local/CD compressed size mismatch");
-        }
-        if local_uncomp != entry.uncomp_size {
-            return Err("zip: local/CD uncompressed size mismatch");
+        if (local_comp != 0 || local_uncomp != 0)
+            && local_comp != ZIP64_SENTINEL
+            && local_uncomp != ZIP64_SENTINEL
+        {
+            if local_comp != entry.comp_size {
+                return Err("zip: local/CD compressed size mismatch");
+            }
+            if local_uncomp != entry.uncomp_size {
+                return Err("zip: local/CD uncompressed size mismatch");
+            }
         }
     }
 
@@ -1023,6 +1033,49 @@ mod tests {
             extract_entry(&entry, 0, make_reader(file)).unwrap_err(),
             "zip: local header has unsupported flags"
         );
+    }
+
+    #[test]
+    fn cd_harmless_flag_bit4_and_over_256_entries_accepted() {
+        let mut cd = Vec::new();
+        for i in 0..300u16 {
+            let name = alloc::format!("OEBPS/ch{:03}.xhtml", i);
+            let mut h = [0u8; 46];
+            h[0..4].copy_from_slice(&CD_SIG.to_le_bytes());
+            // 0x0816: UTF-8 + bit 4 enhanced deflate + compression hints (real-world EPUBs)
+            h[8..10].copy_from_slice(&0x0816u16.to_le_bytes());
+            h[10..12].copy_from_slice(&METHOD_DEFLATE.to_le_bytes());
+            h[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&h);
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let mut idx = ZipIndex::new();
+        idx.parse_central_directory(&cd).unwrap();
+        assert_eq!(idx.count(), 300);
+        assert_eq!(idx.entry_name(299), "OEBPS/ch299.xhtml");
+    }
+
+    #[test]
+    fn cd_skips_unreadable_entry_when_valid_entries_exist() {
+        let mut cd = Vec::new();
+        // Encrypted entry (should be skipped, not abort archive)
+        let mut bad = [0u8; 46];
+        bad[0..4].copy_from_slice(&CD_SIG.to_le_bytes());
+        bad[8..10].copy_from_slice(&GPF_ENCRYPTED.to_le_bytes());
+        bad[28..30].copy_from_slice(&5u16.to_le_bytes());
+        cd.extend_from_slice(&bad);
+        cd.extend_from_slice(b"a.bin");
+        // Valid entry
+        let mut good = [0u8; 46];
+        good[0..4].copy_from_slice(&CD_SIG.to_le_bytes());
+        good[28..30].copy_from_slice(&6u16.to_le_bytes());
+        cd.extend_from_slice(&good);
+        cd.extend_from_slice(b"ok.htm");
+
+        let mut idx = ZipIndex::new();
+        idx.parse_central_directory(&cd).unwrap();
+        assert_eq!(idx.count(), 1);
+        assert_eq!(idx.entry_name(0), "ok.htm");
     }
 
     #[test]
