@@ -138,7 +138,7 @@ impl ImageFormat {
     }
 }
 
-/// Decode a supported image, detecting its format from the actual bytes.
+/// Decode a supported image to 1-bit monochrome, detecting its format from the bytes.
 #[cfg(feature = "images")]
 pub fn decode_image_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedImage, &'static str> {
     match ImageFormat::from_signature(data) {
@@ -147,6 +147,47 @@ pub fn decode_image_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedIm
         Some(ImageFormat::Gif) => gif::decode_gif_fit(data, max_w, max_h),
         None => Err("image: unsupported format"),
     }
+}
+
+/// Decode a supported image directly to calibrated 2-bpp 4-level grayscale.
+#[cfg(feature = "images")]
+pub fn decode_image_fit_2bpp(
+    data: &[u8],
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str> {
+    match ImageFormat::from_signature(data) {
+        Some(ImageFormat::Jpeg) => jpeg::decode_jpeg_fit_2bpp(data, max_w, max_h),
+        Some(ImageFormat::Png) => png::decode_png_fit_2bpp(data, max_w, max_h),
+        Some(ImageFormat::Gif) => gif::decode_gif_fit_2bpp(data, max_w, max_h),
+        None => Err("image: unsupported format"),
+    }
+}
+
+/// Quantize a darkness value (`0 = white ..= 255 = black`) into 4 calibrated
+/// e-ink grayscale levels (`0 = white`, `1 = light gray`, `2 = dark gray`,
+/// `3 = black`), returning `(level, quantized_darkness)`.
+#[cfg(feature = "images")]
+#[inline]
+pub(crate) fn quantize_4gray(darkness: i16) -> (u8, i16) {
+    if darkness < 72 {
+        (0, 0)
+    } else if darkness < 175 {
+        (1, 145)
+    } else if darkness < 230 {
+        (2, 205)
+    } else {
+        (3, 255)
+    }
+}
+
+/// Convert 8-bit luma (`0 = black ..= 255 = white`) to lifted darkness
+/// (`0 = white ..= 255 = black`) preserving shadow detail on dark e-ink panels.
+#[cfg(feature = "images")]
+#[inline]
+pub(crate) fn luma_to_darkness(luma: u8) -> i16 {
+    let raw = (255 - luma) as i32;
+    (raw - ((raw * (255 - raw)) >> 10)).clamp(0, 255) as i16
 }
 
 /// Read an image signature from a stored or raw-DEFLATE ZIP entry.
@@ -211,10 +252,12 @@ pub struct DecodedImage {
     pub width: u16,
     /// Image height in pixels.
     pub height: u16,
-    /// Packed 1-bit pixel data, `stride * height` bytes.
+    /// Packed pixel data (`stride * height` bytes; 1-bit or 2-bit MSB-first).
     pub data: Vec<u8>,
-    /// Bytes per row (`ceil(width / 8)`).
+    /// Bytes per row (`ceil(width / 8)` for 1-bpp, `ceil(width / 4)` for 2-bpp).
     pub stride: usize,
+    /// `true` when `data` holds 2-bpp 4-level grayscale (`0=white..3=black`).
+    pub is_2bpp: bool,
 }
 
 impl core::fmt::Debug for DecodedImage {
@@ -223,6 +266,7 @@ impl core::fmt::Debug for DecodedImage {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("stride", &self.stride)
+            .field("is_2bpp", &self.is_2bpp)
             .field("data_len", &self.data.len())
             .finish()
     }

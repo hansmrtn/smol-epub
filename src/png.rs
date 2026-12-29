@@ -50,7 +50,26 @@ pub type PngImage = DecodedImage;
 ///
 /// The image is integer-downscaled so the result fits within
 /// `max_w` × `max_h` pixels.
+/// Decode a PNG from an in-memory buffer into a fitted 1-bit monochrome bitmap.
 pub fn decode_png_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedImage, &'static str> {
+    decode_png_fit_mode(data, max_w, max_h, false)
+}
+
+/// Decode a PNG from an in-memory buffer directly into a calibrated 2-bpp 4-gray bitmap.
+pub fn decode_png_fit_2bpp(
+    data: &[u8],
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str> {
+    decode_png_fit_mode(data, max_w, max_h, true)
+}
+
+fn decode_png_fit_mode(
+    data: &[u8],
+    max_w: u16,
+    max_h: u16,
+    use_2bpp: bool,
+) -> Result<DecodedImage, &'static str> {
     validate_max_dimensions(max_w, max_h)?;
     let header = parse_ihdr(data)?;
     let idat = collect_idat(data)?;
@@ -80,7 +99,11 @@ pub fn decode_png_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedImag
     let out_w = (src_w / scale).max(1);
     let out_h = (src_h / scale).max(1);
     let out_w_u16 = u16::try_from(out_w).map_err(|_| "png: output width exceeds u16")?;
-    let out_stride = out_w.checked_add(7).ok_or("png: output stride overflow")? / 8;
+    let out_stride = if use_2bpp {
+        out_w.checked_add(3).ok_or("png: output stride overflow")? / 4
+    } else {
+        out_w.checked_add(7).ok_or("png: output stride overflow")? / 8
+    };
 
     // palette -> greyscale LUT (only used for colour type 3)
     let palette_grey = build_palette_lut(header.color_type, &plte)?;
@@ -208,6 +231,8 @@ pub fn decode_png_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedImag
                         &palette_grey,
                         scale,
                         out_w,
+                        out_y,
+                        use_2bpp,
                         &mut err_cur,
                         &mut err_nxt,
                         &mut output[out_y * out_stride..(out_y + 1) * out_stride],
@@ -263,6 +288,7 @@ pub fn decode_png_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedImag
         height: u16::try_from(out_y).map_err(|_| "png: output height exceeds u16")?,
         data: output,
         stride: out_stride,
+        is_2bpp: use_2bpp,
     })
 }
 
@@ -521,6 +547,20 @@ pub fn decode_png_streaming<F>(
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
 {
+    decode_png_streaming_mode(read_fn, data_offset, data_size, max_w, max_h, false)
+}
+
+fn decode_png_streaming_mode<F>(
+    read_fn: F,
+    data_offset: u32,
+    data_size: u32,
+    max_w: u16,
+    max_h: u16,
+    use_2bpp: bool,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
     validate_max_dimensions(max_w, max_h)?;
     let end = data_offset
         .checked_add(data_size)
@@ -530,7 +570,7 @@ where
         offset: data_offset,
         end,
     };
-    decode_png_from(&mut src, max_w, max_h)
+    decode_png_from(&mut src, max_w, max_h, use_2bpp)
 }
 
 /// Backward-compatible alias for [`decode_png_streaming`].
@@ -544,7 +584,37 @@ pub fn decode_png_sd<F>(
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
 {
-    decode_png_streaming(read_fn, data_offset, data_size, max_w, max_h)
+    decode_png_streaming_mode(read_fn, data_offset, data_size, max_w, max_h, false)
+}
+
+/// Decode a stored ZIP PNG directly into a calibrated 2-bpp 4-gray bitmap.
+pub fn decode_png_sd_2bpp<F>(
+    read_fn: F,
+    data_offset: u32,
+    data_size: u32,
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    decode_png_streaming_mode(read_fn, data_offset, data_size, max_w, max_h, true)
+}
+
+fn decode_png_deflate_mode<F>(
+    read_fn: F,
+    data_offset: u32,
+    comp_size: u32,
+    max_w: u16,
+    max_h: u16,
+    use_2bpp: bool,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    validate_max_dimensions(max_w, max_h)?;
+    let mut src = DeflateSource::new(read_fn, data_offset, comp_size)?;
+    decode_png_from(&mut src, max_w, max_h, use_2bpp)
 }
 
 /// Decode a PNG from a **DEFLATE-compressed** ZIP entry by streaming
@@ -562,9 +632,7 @@ pub fn decode_png_deflate_streaming<F>(
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
 {
-    validate_max_dimensions(max_w, max_h)?;
-    let mut src = DeflateSource::new(read_fn, data_offset, comp_size)?;
-    decode_png_from(&mut src, max_w, max_h)
+    decode_png_deflate_mode(read_fn, data_offset, comp_size, max_w, max_h, false)
 }
 
 /// Backward-compatible alias for [`decode_png_deflate_streaming`].
@@ -578,7 +646,21 @@ pub fn decode_png_deflate_sd<F>(
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
 {
-    decode_png_deflate_streaming(read_fn, data_offset, comp_size, max_w, max_h)
+    decode_png_deflate_mode(read_fn, data_offset, comp_size, max_w, max_h, false)
+}
+
+/// Decode a DEFLATE-compressed ZIP PNG directly into a calibrated 2-bpp 4-gray bitmap.
+pub fn decode_png_deflate_sd_2bpp<F>(
+    read_fn: F,
+    data_offset: u32,
+    comp_size: u32,
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    decode_png_deflate_mode(read_fn, data_offset, comp_size, max_w, max_h, true)
 }
 
 // ── dimension peek (no decode) ─────────────────────────────────────
@@ -649,6 +731,7 @@ fn decode_png_from<R: ReadExact>(
     src: &mut R,
     max_w: u16,
     max_h: u16,
+    use_2bpp: bool,
 ) -> Result<DecodedImage, &'static str> {
     validate_max_dimensions(max_w, max_h)?;
     // PNG signature
@@ -746,7 +829,11 @@ fn decode_png_from<R: ReadExact>(
     let out_w = (src_w / scale).max(1);
     let out_h = (src_h / scale).max(1);
     let out_w_u16 = u16::try_from(out_w).map_err(|_| "png: output width exceeds u16")?;
-    let out_stride = out_w.checked_add(7).ok_or("png: output stride overflow")? / 8;
+    let out_stride = if use_2bpp {
+        out_w.checked_add(3).ok_or("png: output stride overflow")? / 4
+    } else {
+        out_w.checked_add(7).ok_or("png: output stride overflow")? / 8
+    };
     let scanline_bytes = header.scanline_bytes()?;
     let bpp = header.bytes_per_pixel();
     log::info!(
@@ -901,6 +988,8 @@ fn decode_png_from<R: ReadExact>(
                         &palette_grey,
                         scale,
                         out_w,
+                        out_y,
+                        use_2bpp,
                         &mut err_cur,
                         &mut err_nxt,
                         &mut output[out_y * out_stride..(out_y + 1) * out_stride],
@@ -994,6 +1083,7 @@ fn decode_png_from<R: ReadExact>(
         height: u16::try_from(out_y).map_err(|_| "png: output height exceeds u16")?,
         data: output,
         stride: out_stride,
+        is_2bpp: use_2bpp,
     })
 }
 
@@ -1418,7 +1508,7 @@ fn unpack_sub_byte_raw(row: &[u8], x: usize, bit_depth: u8) -> Result<u8, &'stat
 
 // Floyd-Steinberg dithering
 
-// dither one source row into 1-bit output; pick every scale-th pixel
+// dither one source row into 1-bit or 2-bit output; pick every scale-th pixel
 #[allow(clippy::too_many_arguments)]
 fn dither_row(
     src_row: &[u8],
@@ -1426,6 +1516,8 @@ fn dither_row(
     pal: &[u8; 256],
     scale: usize,
     out_w: usize,
+    out_y: usize,
+    use_2bpp: bool,
     err_cur: &mut [i16],
     err_nxt: &mut [i16],
     out_row: &mut [u8],
@@ -1433,12 +1525,65 @@ fn dither_row(
     let err_len = out_w
         .checked_add(2)
         .ok_or("png: dither buffer size overflow")?;
-    let out_len = out_w
-        .checked_add(7)
-        .ok_or("png: dither output size overflow")?
-        / 8;
+    let out_len = if use_2bpp {
+        out_w
+            .checked_add(3)
+            .ok_or("png: dither output size overflow")?
+            / 4
+    } else {
+        out_w
+            .checked_add(7)
+            .ok_or("png: dither output size overflow")?
+            / 8
+    };
     if err_cur.len() < err_len || err_nxt.len() < err_len || out_row.len() < out_len {
         return Err("png: dither buffer too short");
+    }
+
+    if use_2bpp {
+        let rtl = (out_y & 1) == 1;
+        for step in 0..out_w {
+            let ox = if rtl { out_w - 1 - step } else { step };
+            let sx = ox
+                .checked_mul(scale)
+                .ok_or("png: source pixel offset overflow")?;
+            let grey = if scale > 1 {
+                let mut sum = 0u32;
+                let mut cnt = 0u32;
+                for dx in 0..scale {
+                    if let Ok(p) = pixel_to_grey(src_row, sx + dx, hdr, pal) {
+                        sum += p as u32;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    return Err("png: source pixel out of range");
+                }
+                (sum / cnt) as u8
+            } else {
+                pixel_to_grey(src_row, sx, hdr, pal)?
+            };
+            let dark = crate::luma_to_darkness(grey);
+            let val = dark.saturating_add(err_cur[ox + 1]).clamp(0, 255);
+            let (level, quant) = crate::quantize_4gray(val);
+            let err = (val - quant) * 7 / 8;
+            if level != 0 {
+                let shift = 6 - ((ox & 3) * 2);
+                out_row[ox >> 2] |= level << shift;
+            }
+            if rtl {
+                err_cur[ox] = err_cur[ox].saturating_add(err * 7 / 16);
+                err_nxt[ox + 2] = err_nxt[ox + 2].saturating_add(err * 3 / 16);
+                err_nxt[ox + 1] = err_nxt[ox + 1].saturating_add(err * 5 / 16);
+                err_nxt[ox] = err_nxt[ox].saturating_add(err / 16);
+            } else {
+                err_cur[ox + 2] = err_cur[ox + 2].saturating_add(err * 7 / 16);
+                err_nxt[ox] = err_nxt[ox].saturating_add(err * 3 / 16);
+                err_nxt[ox + 1] = err_nxt[ox + 1].saturating_add(err * 5 / 16);
+                err_nxt[ox + 2] = err_nxt[ox + 2].saturating_add(err / 16);
+            }
+        }
+        return Ok(());
     }
 
     for ox in 0..out_w {

@@ -151,6 +151,7 @@ fn decode(
     source: &mut impl ReadExact,
     max_w: u16,
     max_h: u16,
+    use_2bpp: bool,
 ) -> Result<DecodedImage, &'static str> {
     if max_w == 0 || max_h == 0 {
         return Err("gif: zero fit bounds");
@@ -216,7 +217,11 @@ fn decode(
         .max(1) as usize;
     let width = (canvas_w as usize / scale).max(1);
     let height = (canvas_h as usize / scale).max(1);
-    let stride = width.div_ceil(8);
+    let stride = if use_2bpp {
+        width.div_ceil(4)
+    } else {
+        width.div_ceil(8)
+    };
     let mut output = allocated(stride * height, 0u8)?;
     let min_bits = byte(source)?;
     if !(2..=8).contains(&min_bits) {
@@ -301,7 +306,16 @@ fn decode(
             {
                 let ox = x / scale;
                 let oy = y / scale;
-                if (grey[index as usize] as u16) < BAYER[oy & 3][ox & 3] as u16 * 16 + 8 {
+                if use_2bpp {
+                    let bayer = BAYER[oy & 3][ox & 3] as i16 - 8;
+                    let dark = (crate::luma_to_darkness(grey[index as usize]) + bayer * 3)
+                        .clamp(0, 255);
+                    let (level, _) = crate::quantize_4gray(dark);
+                    if level != 0 {
+                        let shift = 6 - ((ox & 3) * 2);
+                        output[oy * stride + (ox >> 2)] |= level << shift;
+                    }
+                } else if (grey[index as usize] as u16) < BAYER[oy & 3][ox & 3] as u16 * 16 + 8 {
                     output[oy * stride + ox / 8] |= 1 << (7 - ox % 8);
                 }
             }
@@ -323,21 +337,31 @@ fn decode(
         height: height as u16,
         data: output,
         stride,
+        is_2bpp: use_2bpp,
     })
 }
 
 /// Decode the first GIF image to a fitted, ordered-dithered 1-bit bitmap.
 pub fn decode_gif_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedImage, &'static str> {
-    decode(&mut SliceSource(data), max_w, max_h)
+    decode(&mut SliceSource(data), max_w, max_h, false)
 }
 
-/// Decode a stored ZIP image using buffered, bounded-memory reads.
-pub fn decode_gif_sd<F>(
+/// Decode the first GIF image directly to a calibrated 2-bpp 4-gray bitmap.
+pub fn decode_gif_fit_2bpp(
+    data: &[u8],
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str> {
+    decode(&mut SliceSource(data), max_w, max_h, true)
+}
+
+fn decode_gif_sd_mode<F>(
     read: F,
     offset: u32,
     size: u32,
     max_w: u16,
     max_h: u16,
+    use_2bpp: bool,
 ) -> Result<DecodedImage, &'static str>
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
@@ -356,7 +380,36 @@ where
         },
         max_w,
         max_h,
+        use_2bpp,
     )
+}
+
+/// Decode a stored ZIP image using buffered, bounded-memory reads.
+pub fn decode_gif_sd<F>(
+    read: F,
+    offset: u32,
+    size: u32,
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    decode_gif_sd_mode(read, offset, size, max_w, max_h, false)
+}
+
+/// Decode a stored ZIP GIF directly into a calibrated 2-bpp 4-gray bitmap.
+pub fn decode_gif_sd_2bpp<F>(
+    read: F,
+    offset: u32,
+    size: u32,
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    decode_gif_sd_mode(read, offset, size, max_w, max_h, true)
 }
 
 /// Decode a DEFLATE-compressed ZIP image without extracting its full data.
@@ -377,6 +430,29 @@ where
         &mut DeflateSource::new(read, offset, compressed_size)?,
         max_w,
         max_h,
+        false,
+    )
+}
+
+/// Decode a DEFLATE-compressed ZIP GIF directly into a calibrated 2-bpp 4-gray bitmap.
+pub fn decode_gif_deflate_sd_2bpp<F>(
+    read: F,
+    offset: u32,
+    compressed_size: u32,
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    if max_w == 0 || max_h == 0 {
+        return Err("gif: zero fit bounds");
+    }
+    decode(
+        &mut DeflateSource::new(read, offset, compressed_size)?,
+        max_w,
+        max_h,
+        true,
     )
 }
 
@@ -384,6 +460,44 @@ where
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn gif_2bpp_produces_packed_4gray_levels() {
+        // 4-color palette: black (0), dark gray (70), light gray (150), white (255)
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&4u16.to_le_bytes());
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.extend_from_slice(&[0x81, 0, 0]); // global 4-entry palette
+        gif.extend_from_slice(&[0, 0, 0, 70, 70, 70, 150, 150, 150, 255, 255, 255]);
+        gif.push(0x2c);
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&4u16.to_le_bytes());
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.push(0);
+        gif.push(2); // min code size 2 -> clear=4, end=5
+        // Pack LZW codes LSB-first: clear(4), 0, 1 (3-bit), 2 (3-bit -> width=4), 3 (4-bit), end(5) (4-bit)
+        let mut bits: u32 = 0;
+        let mut n = 0;
+        for (code, w) in [(4u32, 3), (0, 3), (1, 3), (2, 3), (3, 4), (5, 4)] {
+            bits |= code << n;
+            n += w;
+        }
+        let bytes = bits.to_le_bytes();
+        let len = (n + 7) / 8;
+        gif.push(len as u8);
+        gif.extend_from_slice(&bytes[..len]);
+        gif.push(0);
+        gif.push(0x3b);
+
+        let img = decode_gif_fit_2bpp(&gif, 10, 10).unwrap();
+        assert!(img.is_2bpp);
+        assert_eq!((img.width, img.height, img.stride), (4, 1, 1));
+        let p0 = (img.data[0] >> 6) & 3;
+        let p3 = img.data[0] & 3;
+        assert_eq!(p0, 3); // black
+        assert_eq!(p3, 0); // white
+    }
 
     fn fixture(w: u16, h: u16, interlaced: bool, transparent: bool, indices: &[u8]) -> Vec<u8> {
         let mut gif = b"GIF89a".to_vec();

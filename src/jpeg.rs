@@ -571,21 +571,29 @@ pub fn decode_jpeg_fit(data: &[u8], max_w: u16, max_h: u16) -> Result<DecodedIma
     validate_tables(&st)?;
 
     let reader = SliceReader::new(data, st.scan_start);
-    decode_baseline(&st, BitReader::new(reader), max_w, max_h)
+    decode_baseline(&st, BitReader::new(reader), max_w, max_h, false)
 }
 
-/// Decode a JPEG from a **stored** (uncompressed) ZIP entry by streaming
-/// 4 KB chunks through `read_fn`.
-///
-/// `read_fn(offset, buf)` reads bytes at the given absolute offset and
-/// returns the number of bytes actually read. Progressive JPEGs are
-/// decoded using the first scan only.
-pub fn decode_jpeg_streaming<F>(
+/// Decode a JPEG directly into a calibrated 2-bpp 4-level grayscale bitmap.
+pub fn decode_jpeg_fit_2bpp(
+    data: &[u8],
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str> {
+    validate_max_dimensions(max_w, max_h)?;
+    let st = parse_markers(data)?;
+    validate_tables(&st)?;
+    let reader = SliceReader::new(data, st.scan_start);
+    decode_baseline(&st, BitReader::new(reader), max_w, max_h, true)
+}
+
+fn decode_jpeg_streaming_mode<F>(
     mut read_fn: F,
     data_offset: u32,
     data_size: u32,
     max_w: u16,
     max_h: u16,
+    use_2bpp: bool,
 ) -> Result<DecodedImage, &'static str>
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
@@ -594,7 +602,6 @@ where
     let data_end = data_offset
         .checked_add(data_size)
         .ok_or("jpeg: entry range overflows u32")?;
-    // read the first portion of the JPEG for marker parsing
     let hdr_size =
         HEADER_READ.min(usize::try_from(data_size).map_err(|_| "jpeg: entry size too large")?);
     let mut hdr = Vec::new();
@@ -608,19 +615,33 @@ where
     hdr.truncate(n);
 
     let st = parse_markers(&hdr)?;
-
     validate_tables(&st)?;
-
-    // free header; marker data is now in JpegState
     drop(hdr);
 
     let scan_abs = data_offset
         .checked_add(u32::try_from(st.scan_start).map_err(|_| "jpeg: scan offset too large")?)
         .ok_or("jpeg: scan offset overflows u32")?;
-    let end_abs = data_end;
-    let reader = ChunkReader::new(read_fn, scan_abs, end_abs);
+    let reader = ChunkReader::new(read_fn, scan_abs, data_end);
+    decode_baseline(&st, BitReader::new(reader), max_w, max_h, use_2bpp)
+}
 
-    decode_baseline(&st, BitReader::new(reader), max_w, max_h)
+/// Decode a JPEG from a **stored** (uncompressed) ZIP entry by streaming
+/// 4 KB chunks through `read_fn`.
+///
+/// `read_fn(offset, buf)` reads bytes at the given absolute offset and
+/// returns the number of bytes actually read. Progressive JPEGs are
+/// decoded using the first scan only.
+pub fn decode_jpeg_streaming<F>(
+    read_fn: F,
+    data_offset: u32,
+    data_size: u32,
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    decode_jpeg_streaming_mode(read_fn, data_offset, data_size, max_w, max_h, false)
 }
 
 /// Backward-compatible alias for [`decode_jpeg_streaming`].
@@ -634,7 +655,71 @@ pub fn decode_jpeg_sd<F>(
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
 {
-    decode_jpeg_streaming(read_fn, data_offset, data_size, max_w, max_h)
+    decode_jpeg_streaming_mode(read_fn, data_offset, data_size, max_w, max_h, false)
+}
+
+/// Decode a stored ZIP JPEG directly into a 2-bpp 4-level grayscale bitmap.
+pub fn decode_jpeg_sd_2bpp<F>(
+    read_fn: F,
+    data_offset: u32,
+    data_size: u32,
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    decode_jpeg_streaming_mode(read_fn, data_offset, data_size, max_w, max_h, true)
+}
+
+fn decode_jpeg_deflate_mode<F>(
+    read_fn: F,
+    data_offset: u32,
+    comp_size: u32,
+    uncomp_size: u32,
+    max_w: u16,
+    max_h: u16,
+    use_2bpp: bool,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    validate_max_dimensions(max_w, max_h)?;
+    let mut deflate = DeflateReader::new(read_fn, data_offset, comp_size)?;
+
+    let hdr_size =
+        HEADER_READ.min(usize::try_from(uncomp_size).map_err(|_| "jpeg: entry size too large")?);
+    let mut hdr = Vec::new();
+    hdr.try_reserve_exact(hdr_size)
+        .map_err(|_| "jpeg: OOM for header")?;
+    hdr.resize(hdr_size, 0);
+    let n = deflate.read_bytes(&mut hdr)?;
+    hdr.truncate(n);
+
+    let st = parse_markers(&hdr)?;
+    validate_tables(&st)?;
+
+    let scan_start = st.scan_start;
+    if scan_start > n {
+        let skip = scan_start - n;
+        let mut trash = [0u8; 256];
+        let mut left = skip;
+        while left > 0 {
+            let chunk = left.min(trash.len());
+            let got = deflate.read_bytes(&mut trash[..chunk])?;
+            if got == 0 {
+                return Err("jpeg: truncated DEFLATE before scan data");
+            }
+            left -= got;
+        }
+    } else {
+        let rewind = n - scan_start;
+        deflate.read_pos -= rewind;
+        deflate.avail += rewind;
+    }
+
+    drop(hdr);
+    decode_baseline(&st, BitReader::new(deflate), max_w, max_h, use_2bpp)
 }
 
 /// Decode a JPEG from a **DEFLATE-compressed** ZIP entry by streaming
@@ -653,50 +738,15 @@ pub fn decode_jpeg_deflate_streaming<F>(
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
 {
-    validate_max_dimensions(max_w, max_h)?;
-    let mut deflate = DeflateReader::new(read_fn, data_offset, comp_size)?;
-
-    // decompress enough for marker parsing
-    let hdr_size =
-        HEADER_READ.min(usize::try_from(uncomp_size).map_err(|_| "jpeg: entry size too large")?);
-    let mut hdr = Vec::new();
-    hdr.try_reserve_exact(hdr_size)
-        .map_err(|_| "jpeg: OOM for header")?;
-    hdr.resize(hdr_size, 0);
-    let n = deflate.read_bytes(&mut hdr)?;
-    hdr.truncate(n);
-
-    let st = parse_markers(&hdr)?;
-
-    validate_tables(&st)?;
-
-    // advance past header bytes already decompressed beyond scan_start;
-    // if scan_start > n skip forward; if <= n rewind read cursor
-    let scan_start = st.scan_start;
-    if scan_start > n {
-        // rare: headers larger than HEADER_READ; skip forward
-        let skip = scan_start - n;
-        let mut trash = [0u8; 256];
-        let mut left = skip;
-        while left > 0 {
-            let chunk = left.min(trash.len());
-            let got = deflate.read_bytes(&mut trash[..chunk])?;
-            if got == 0 {
-                return Err("jpeg: truncated DEFLATE before scan data");
-            }
-            left -= got;
-        }
-    } else {
-        // bytes from scan_start..n already in window; rewind read cursor
-        let rewind = n - scan_start;
-        deflate.read_pos -= rewind;
-        deflate.avail += rewind;
-    }
-
-    // free header; marker data is in JpegState
-    drop(hdr);
-
-    decode_baseline(&st, BitReader::new(deflate), max_w, max_h)
+    decode_jpeg_deflate_mode(
+        read_fn,
+        data_offset,
+        comp_size,
+        uncomp_size,
+        max_w,
+        max_h,
+        false,
+    )
 }
 
 /// Backward-compatible alias for [`decode_jpeg_deflate_streaming`].
@@ -711,7 +761,38 @@ pub fn decode_jpeg_deflate_sd<F>(
 where
     F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
 {
-    decode_jpeg_deflate_streaming(read_fn, data_offset, comp_size, uncomp_size, max_w, max_h)
+    decode_jpeg_deflate_mode(
+        read_fn,
+        data_offset,
+        comp_size,
+        uncomp_size,
+        max_w,
+        max_h,
+        false,
+    )
+}
+
+/// Decode a DEFLATE-compressed ZIP JPEG directly into a 2-bpp 4-level grayscale bitmap.
+pub fn decode_jpeg_deflate_sd_2bpp<F>(
+    read_fn: F,
+    data_offset: u32,
+    comp_size: u32,
+    uncomp_size: u32,
+    max_w: u16,
+    max_h: u16,
+) -> Result<DecodedImage, &'static str>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<usize, &'static str>,
+{
+    decode_jpeg_deflate_mode(
+        read_fn,
+        data_offset,
+        comp_size,
+        uncomp_size,
+        max_w,
+        max_h,
+        true,
+    )
 }
 
 // ── dimension peek (no decode) ─────────────────────────────────────
@@ -851,6 +932,7 @@ fn decode_baseline<R: JpegRead>(
     mut reader: BitReader<R>,
     max_w: u16,
     max_h: u16,
+    use_2bpp: bool,
 ) -> Result<DecodedImage, &'static str> {
     validate_max_dimensions(max_w, max_h)?;
     let w = st.width as usize;
@@ -875,7 +957,11 @@ fn decode_baseline<R: JpegRead>(
     };
     let out_w = (w / scale).max(1);
     let out_h = (h / scale).max(1);
-    let out_stride = out_w.checked_add(7).ok_or("jpeg: output stride overflow")? / 8;
+    let out_stride = if use_2bpp {
+        out_w.checked_add(3).ok_or("jpeg: output stride overflow")? / 4
+    } else {
+        out_w.checked_add(7).ok_or("jpeg: output stride overflow")? / 8
+    };
 
     let mcu_w = st.max_h as usize * 8;
     let mcu_h = st.max_v as usize * 8;
@@ -1020,6 +1106,8 @@ fn decode_baseline<R: JpegRead>(
                 &y_row[row_off..],
                 scale,
                 out_w,
+                out_y,
+                use_2bpp,
                 &mut err_cur,
                 &mut err_nxt,
                 out_row,
@@ -1035,6 +1123,7 @@ fn decode_baseline<R: JpegRead>(
         height: out_y as u16,
         data: output,
         stride: out_stride,
+        is_2bpp: use_2bpp,
     })
 }
 
@@ -1601,10 +1690,13 @@ fn idct(block: &[i32; 64], out: &mut [u8; 64]) {
 
 // dither one row of Y pixels from the MCU row buffer inline
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn dither_row_grey(
     row: &[u8],
     scale: usize,
     out_w: usize,
+    out_y: usize,
+    use_2bpp: bool,
     err_cur: &mut [i16],
     err_nxt: &mut [i16],
     out_row: &mut [u8],
@@ -1612,12 +1704,67 @@ fn dither_row_grey(
     let err_len = out_w
         .checked_add(2)
         .ok_or("jpeg: dither buffer size overflow")?;
-    let out_len = out_w
-        .checked_add(7)
-        .ok_or("jpeg: dither output size overflow")?
-        / 8;
+    let out_len = if use_2bpp {
+        out_w
+            .checked_add(3)
+            .ok_or("jpeg: dither output size overflow")?
+            / 4
+    } else {
+        out_w
+            .checked_add(7)
+            .ok_or("jpeg: dither output size overflow")?
+            / 8
+    };
     if err_cur.len() < err_len || err_nxt.len() < err_len || out_row.len() < out_len {
         return Err("jpeg: dither buffer too short");
+    }
+
+    if use_2bpp {
+        let rtl = (out_y & 1) == 1;
+        for step in 0..out_w {
+            let ox = if rtl { out_w - 1 - step } else { step };
+            let sx = ox
+                .checked_mul(scale)
+                .ok_or("jpeg: source pixel offset overflow")?;
+            let g = if scale > 1 {
+                let mut sum = 0u32;
+                let mut cnt = 0u32;
+                for dx in 0..scale {
+                    if let Some(&p) = row.get(sx + dx) {
+                        sum += p as u32;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    return Err("jpeg: source pixel outside MCU row");
+                }
+                (sum / cnt) as u8
+            } else {
+                row.get(sx)
+                    .copied()
+                    .ok_or("jpeg: source pixel outside MCU row")?
+            };
+            let dark = crate::luma_to_darkness(g);
+            let val = dark.saturating_add(err_cur[ox + 1]).clamp(0, 255);
+            let (level, quant) = crate::quantize_4gray(val);
+            let e = (val - quant) * 7 / 8;
+            if level != 0 {
+                let shift = 6 - ((ox & 3) * 2);
+                out_row[ox >> 2] |= level << shift;
+            }
+            if rtl {
+                err_cur[ox] = err_cur[ox].saturating_add(e * 7 / 16);
+                err_nxt[ox + 2] = err_nxt[ox + 2].saturating_add(e * 3 / 16);
+                err_nxt[ox + 1] = err_nxt[ox + 1].saturating_add(e * 5 / 16);
+                err_nxt[ox] = err_nxt[ox].saturating_add(e / 16);
+            } else {
+                err_cur[ox + 2] = err_cur[ox + 2].saturating_add(e * 7 / 16);
+                err_nxt[ox] = err_nxt[ox].saturating_add(e * 3 / 16);
+                err_nxt[ox + 1] = err_nxt[ox + 1].saturating_add(e * 5 / 16);
+                err_nxt[ox + 2] = err_nxt[ox + 2].saturating_add(e / 16);
+            }
+        }
+        return Ok(());
     }
 
     for ox in 0..out_w {
